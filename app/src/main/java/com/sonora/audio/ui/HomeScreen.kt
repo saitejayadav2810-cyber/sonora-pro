@@ -715,7 +715,7 @@ fun HomeScreen(
                         modifier = Modifier.padding(start = 16.dp, top = 16.dp, bottom = 4.dp),
                     )
                     Text(
-                        "Sonora Audio",
+                        "Sonora Pro",
                         style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
                         color = So.Muted,
                         // v1.1.18 (D): 4dp — the language chip row
@@ -865,7 +865,7 @@ fun HomeScreen(
             item {
                 EmptyErrorState(
                     title = "Music permission needed",
-                    message = "Sonora needs access to the audio files on this device to build your library. Nothing leaves the phone.",
+                    message = "Sonora Pro needs access to the audio files on this device to build your library. Nothing leaves the phone.",
                     actionLabel = "Allow access",
                     onAction = onGrantPermission,
                 )

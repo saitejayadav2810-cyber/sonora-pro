@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "SonoraAudio"
+rootProject.name = "SonoraPro"
 include(":app")

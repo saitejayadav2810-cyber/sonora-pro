@@ -773,8 +773,8 @@ class PlaybackService : MediaSessionService() {
  * route back here to PlayerController.next()/previous().
  */
 object NotificationNavBridge {
-    const val CMD_NEXT = "com.sonora.audio.NEXT"
-    const val CMD_PREVIOUS = "com.sonora.audio.PREVIOUS"
+    const val CMD_NEXT = "com.sonora.pro.NEXT"
+    const val CMD_PREVIOUS = "com.sonora.pro.PREVIOUS"
 
     @Volatile var onNext: (() -> Unit)? = null
     @Volatile var onPrevious: (() -> Unit)? = null

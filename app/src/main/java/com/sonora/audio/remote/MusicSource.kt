@@ -54,7 +54,7 @@ object Http {
             .callTimeout(timeoutSec, TimeUnit.SECONDS).build()
         return try {
             val req = Request.Builder().url(url)
-                .header("User-Agent", "SonoraAudio/1.1 (Android)")
+                .header("User-Agent", "SonoraPro/1.1 (Android)")
                 .build()
             c.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) null else resp.body?.string()
@@ -68,7 +68,7 @@ object Http {
     fun getWithCode(url: String): Pair<Int, String?> {
         return try {
             val req = Request.Builder().url(url)
-                .header("User-Agent", "SonoraAudio/1.1 (Android)")
+                .header("User-Agent", "SonoraPro/1.1 (Android)")
                 .build()
             client.newCall(req).execute().use { resp ->
                 resp.code to (if (resp.isSuccessful) resp.body?.string() else null)
@@ -88,7 +88,7 @@ object Http {
     suspend fun getWithCodeCancellable(url: String): Pair<Int, String?> =
         kotlinx.coroutines.suspendCancellableCoroutine { cont ->
             val req = Request.Builder().url(url)
-                .header("User-Agent", "SonoraAudio/1.1 (Android)")
+                .header("User-Agent", "SonoraPro/1.1 (Android)")
                 .build()
             val call = client.newCall(req)
             cont.invokeOnCancellation { call.cancel() }

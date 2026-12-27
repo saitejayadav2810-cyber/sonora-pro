@@ -62,7 +62,7 @@ private fun NameBadgePreview(cfg: SonoraLogic.BadgeConfig) {
                     color = So.Text, fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    "Sonora Audio",
+                    "Sonora Pro",
                     style = MaterialTheme.typography.bodySmall,
                     color = So.Muted,
                 )

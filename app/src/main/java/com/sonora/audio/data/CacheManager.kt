@@ -373,7 +373,7 @@ class CacheManager(
     private fun download(track: AudioTrack, target: String) {
         try {
             val request = Request.Builder().url(track.mediaUri)
-                .header("User-Agent", "SonoraAudio/1.1 (Android)")
+                .header("User-Agent", "SonoraPro/1.1 (Android)")
                 .build()
             val call = client.newCall(request)
             activeCalls[track.id] = call

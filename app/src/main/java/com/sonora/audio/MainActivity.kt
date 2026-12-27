@@ -329,7 +329,7 @@ private fun MainActivity.SonoraRoot(container: AppContainer) {
         container.cacheManager.onChanged = { bump() }
         com.sonora.audio.player.DspRuntime.loadFrom(settings)
         container.routeMonitor.start()
-        com.sonora.audio.data.DiagLog.log("app", "Sonora ${BuildConstants.VERSION_NAME} started")
+        com.sonora.audio.data.DiagLog.log("app", "Sonora Pro ${BuildConstants.VERSION_NAME} started")
         controller.onTrackStarted = { track ->
             // v1.1.9 (AUDIT P1-8): history writes leave the main thread.
             scope.launch(Dispatchers.IO) { store.recordPlay(track) }

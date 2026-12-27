@@ -21,14 +21,14 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.sonora.audio"
+        applicationId = "com.sonora.pro"
         minSdk = 26
         targetSdk = 34
-        versionCode = 43
-        versionName = "1.1.41"
+        versionCode = 44
+        versionName = "1.1.41-pro"
 
         buildConfigField("String", "JAMENDO_CLIENT_ID", "\"${sonoraKey("JAMENDO_CLIENT_ID")}\"")
-        buildConfigField("String", "AUDIUS_APP_NAME", "\"${sonoraKey("AUDIUS_APP_NAME", "SonoraAudio")}\"")
+        buildConfigField("String", "AUDIUS_APP_NAME", "\"${sonoraKey("AUDIUS_APP_NAME", "SonoraPro")}\"")
     }
 
     buildTypes {

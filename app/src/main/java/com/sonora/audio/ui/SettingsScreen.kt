@@ -135,7 +135,7 @@ fun SettingsScreen(
                     } catch (_: Throwable) { null }
                     val data = text?.let { BackupLogic.parseBackup(it) }
                     if (data == null) {
-                        "That file is not a Sonora backup"
+                        "That file is not a Sonora Pro or Sonora backup"
                     } else {
                         val existingNames = ui.store.playlists().map { it.name.lowercase() }.toMutableSet()
                         var addedPlaylists = 0
@@ -382,7 +382,7 @@ fun SettingsScreen(
         item {
             Text("Startup tab", color = So.Text, modifier = Modifier.padding(start = 16.dp, top = 12.dp))
             Text(
-                "The tab Sonora opens on when the app starts.",
+                "The tab Sonora Pro opens on when the app starts.",
                 color = So.Muted, style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.padding(start = 16.dp),
             )
@@ -851,7 +851,7 @@ fun SettingsScreen(
             }
             SwitchRow(
                 "Clear cache when app is closed",
-                "Clears the stream cache and temporary files when you swipe Sonora away from Recents. " +
+                "Clears the stream cache and temporary files when you swipe Sonora Pro away from Recents. " +
                     "Downloads, favourites and playlists stay untouched. Cache now: ${formatBytes(cacheBytes)}",
                 settings.clearCacheOnClose,
             ) { settings.clearCacheOnClose = it; bump() }
@@ -862,7 +862,7 @@ fun SettingsScreen(
                 Modifier.padding(horizontal = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                TextButton(onClick = { exportLauncher.launch("sonora-backup.json") }) {
+                TextButton(onClick = { exportLauncher.launch("sonora-pro-backup.json") }) {
                     Text("Export backup (JSON)", color = So.Accent)
                 }
                 TextButton(onClick = {
@@ -945,9 +945,9 @@ fun SettingsScreen(
         }
         item {
             Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                Text("Sonora Audio", color = So.Text)
+                Text("Sonora Pro", color = So.Text)
                 Text(
-                    "Version ${BuildConstants.VERSION_NAME} • Package com.sonora.audio",
+                    "Version ${BuildConstants.VERSION_NAME} • Package ${BuildConstants.APPLICATION_ID}",
                     color = So.Muted, style = MaterialTheme.typography.bodySmall,
                 )
                 Text(
@@ -997,7 +997,7 @@ fun SettingsScreen(
                     Row {
                         TextButton(onClick = {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("Sonora diagnostics", logText))
+                            cm.setPrimaryClip(ClipData.newPlainText("Sonora Pro diagnostics", logText))
                         }) { Text("Copy", color = So.Accent) }
                         TextButton(onClick = {
                             val intent = Intent(Intent.ACTION_SEND).apply {
