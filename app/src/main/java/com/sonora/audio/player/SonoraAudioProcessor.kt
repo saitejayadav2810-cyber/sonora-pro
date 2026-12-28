@@ -41,7 +41,7 @@ import kotlin.math.roundToInt
  * Settings are read from [DspRuntime] per buffer, so UI changes
  * apply live without rebuilding the player.
  */
-@OptIn(UnstableApi::class)
+@androidx.annotation.OptIn(markerClass = [UnstableApi::class])
 class SonoraAudioProcessor : BaseAudioProcessor() {
 
     private var sampleRate = -1

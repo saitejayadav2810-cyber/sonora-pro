@@ -49,7 +49,7 @@ import kotlinx.coroutines.launch
  * transitions are gapless and the player is never recreated between
  * tracks.
  */
-@OptIn(UnstableApi::class)
+@androidx.annotation.OptIn(markerClass = [UnstableApi::class])
 class PlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
