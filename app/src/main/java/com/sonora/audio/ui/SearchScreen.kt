@@ -18,13 +18,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -32,9 +32,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.sonora.audio.data.AlbumInfo
@@ -45,6 +50,7 @@ import com.sonora.audio.data.SourceTypes
 import com.sonora.audio.remote.MusicRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
@@ -75,46 +81,25 @@ class SearchFeedState {
 
 @Composable
 fun SearchScreen(ui: SonoraUi, feeds: SearchFeedState, resetToken: Int = 0) {
-    // Search holds NO overlay state of its own — every detail it
-    // opens (album / artist / playlist) pushes onto MainActivity's
-    // per-tab detail stack (v1.1.12, BUG 3). Its
-    // query/chip/category below are the tab's ROOT controls, not
-    // overlays, and are deliberately preserved across nav taps
-    // (wiping a half-typed query on a tab re-tap would lose user
-    // input, and there is no deeper Search page to back out of).
-    // [resetToken] is accepted for symmetry with the other tabs
-    // and intentionally not consumed.
     @Suppress("UNUSED_VARIABLE") val navResetToken = resetToken
-    // v1.1.9 (AUDIT P2-3): query/chip/category survive process death.
     var query by rememberSaveable { mutableStateOf("") }
     var chip by rememberSaveable { mutableStateOf("ALL") }
     var category by rememberSaveable { mutableStateOf("Songs") }
-    // v1.1.12 (BUG 2): retained in the activity-scoped holder.
     var remoteResults by feeds.remoteResults
     var searching by remember { mutableStateOf(false) }
     var recentSearches by remember { mutableStateOf<List<String>>(emptyList()) }
     var searchesVersion by remember { mutableIntStateOf(0) }
-    // v1.1.9 (AUDIT P1-8): recent-search reads run on IO.
+    val scope = rememberCoroutineScope()
+    val haptic = rememberProHaptic()
+    val animationsOn = rememberAnimationsEnabled()
     LaunchedEffect(ui.version, searchesVersion) {
         recentSearches = withContext(Dispatchers.IO) { ui.store.recentSearches() }
     }
 
     val jamendoReady = ui.repository.jamendo.isConfigured()
 
-    // Debounced unified search.
-    // v1.1.9 (AUDIT P1-4): the previous query's results are cleared
-    // the moment the query/chip changes — stale rows are never left
-    // tappable under a new query — and a generation counter guards
-    // the assignment, so a slow earlier search can never overwrite
-    // a newer one. (The HTTP calls themselves are cancellable now,
-    // so the effect's cancellation actually stops the network work.)
     var searchGeneration by remember { mutableIntStateOf(0) }
     LaunchedEffect(query, chip) {
-        // v1.1.12 (BUG 2): retained results for THIS query/chip —
-        // a plain tab return skips the clear + refetch entirely
-        // and the lists below render the holder's data at once.
-        // A changed query/chip falls through to the v1.1.9 hygiene
-        // path (clear first, generation-guarded assignment).
         val stamp = "$query|$chip"
         if (feeds.servedStamp == stamp && feeds.remoteResults.value != null) {
             searching = false
@@ -130,12 +115,10 @@ fun SearchScreen(ui: SonoraUi, feeds: SearchFeedState, resetToken: Int = 0) {
         delay(400)
         val results = when {
             chip == "ALL" -> ui.repository.searchAll(query)
-            chip == SourceTypes.LOCAL -> null // local groups are computed synchronously below
-            // Full per-source results so the category tabs have real
-            // albums / playlists / artists under every source chip.
+            chip == SourceTypes.LOCAL -> null
             else -> ui.repository.searchSourceFull(chip, query)
         }
-        if (generation != searchGeneration) return@LaunchedEffect // superseded
+        if (generation != searchGeneration) return@LaunchedEffect
         remoteResults = results
         feeds.servedStamp = stamp
         searching = false
@@ -170,60 +153,90 @@ fun SearchScreen(ui: SonoraUi, feeds: SearchFeedState, resetToken: Int = 0) {
     val pendingId = ui.pendingState()
 
     Column(Modifier.fillMaxSize()) {
-        OutlinedTextField(
-            value = query,
-            onValueChange = { query = it },
-            // v1.1.9: placeholder can never wrap (input sweep).
-            placeholder = {
-                Text(
-                    "Search songs, albums, artists", maxLines = 1, softWrap = false,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            },
-            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = "Search") },
-            trailingIcon = {
-                if (query.isNotEmpty()) {
-                    IconButton(onClick = { query = "" }) {
-                        Icon(Icons.Filled.Clear, contentDescription = "Clear search")
+        GlassSurface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            shape = RoundedCornerShape(So.CardCorner),
+            strong = true,
+        ) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = {
+                    Text(
+                        "Search songs, albums, artists",
+                        color = So.Muted,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = "Search", tint = So.Accent) },
+                trailingIcon = {
+                    if (query.isNotEmpty()) {
+                        IconButton(onClick = { query = "" }) {
+                            Icon(Icons.Filled.Clear, contentDescription = "Clear search", tint = So.Muted)
+                        }
                     }
-                }
-            },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth().padding(16.dp),
-        )
+                },
+                singleLine = true,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = Color.Transparent,
+                    unfocusedBorderColor = Color.Transparent,
+                    focusedTextColor = So.Text,
+                    unfocusedTextColor = So.Text,
+                    cursorColor = So.Accent,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
         LazyRow(
             contentPadding = PaddingValues(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             val chips = listOf(
-                // v1.1.9 (brand sweep): the SAAVN chip reads "Online".
                 "ALL" to "All", SourceTypes.SAAVN to "Online", SourceTypes.LOCAL to "Local",
                 SourceTypes.ARCHIVE to "Archive",
                 SourceTypes.AUDIUS to "Audius", SourceTypes.JAMENDO to "Jamendo",
             )
             items(chips, key = { it.first }) { (value, label) ->
                 val enabled = value != SourceTypes.JAMENDO || jamendoReady
+                val selected = chip == value
                 FilterChip(
-                    selected = chip == value,
+                    selected = selected,
                     enabled = enabled,
-                    onClick = { chip = value },
+                    onClick = {
+                        haptic(HapticFeedbackType.TextHandleMove)
+                        chip = value
+                    },
                     label = { Text(if (value == SourceTypes.JAMENDO && !jamendoReady) "Jamendo (no key)" else label) },
+                    shape = RoundedCornerShape(50),
+                    border = FilterChipDefaults.filterChipBorder(
+                        enabled = enabled,
+                        selected = selected,
+                        borderColor = So.GlassBorder,
+                        selectedBorderColor = So.Accent,
+                    ),
                     colors = FilterChipDefaults.filterChipColors(
+                        containerColor = So.SurfaceGlass,
+                        labelColor = So.Text,
                         selectedContainerColor = So.Accent,
                         selectedLabelColor = So.OnAccent,
+                        disabledContainerColor = So.SurfaceGlass.copy(alpha = 0.4f),
+                        disabledLabelColor = So.Muted,
                     ),
                 )
             }
         }
 
-        // v1.1.1: per-source status line — which source answered, which failed.
         val statusText = remoteResults?.sourceStatus?.values
             ?.filter { it.isNotBlank() }?.joinToString("  •  ")
         if (!statusText.isNullOrBlank() && query.isNotBlank()) {
             Text(
                 statusText,
                 color = So.Muted,
-                style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             )
         }
@@ -233,20 +246,36 @@ fun SearchScreen(ui: SonoraUi, feeds: SearchFeedState, resetToken: Int = 0) {
                 if (So.showRecentSearches && recentSearches.isNotEmpty()) {
                     item { SectionHeader("Recent searches") }
                     items(recentSearches, key = { it }) { recent ->
-                        Row(
-                            Modifier.fillMaxWidth().clickable { query = recent }
-                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                        GlassSurface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 4.dp)
+                                .clickable {
+                                    haptic(HapticFeedbackType.TextHandleMove)
+                                    query = recent
+                                },
+                            shape = RoundedCornerShape(14.dp),
                         ) {
-                            Text(recent, color = So.Text, modifier = Modifier.weight(1f))
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(Icons.Filled.Search, contentDescription = null, tint = So.Muted)
+                                Spacer(Modifier.padding(horizontal = 6.dp))
+                                Text(recent, color = So.Text, modifier = Modifier.weight(1f))
+                            }
                         }
                     }
                     item {
                         Text(
                             "Clear recent searches",
                             color = So.Accent,
+                            fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.clickable {
-                                ui.store.clearSearchHistory()
-                                recentSearches = emptyList()
+                                scope.launch {
+                                    withContext(Dispatchers.IO) { ui.store.clearSearchHistory() }
+                                    recentSearches = emptyList()
+                                }
                             }.padding(horizontal = 16.dp, vertical = 12.dp),
                         )
                     }
@@ -259,26 +288,33 @@ fun SearchScreen(ui: SonoraUi, feeds: SearchFeedState, resetToken: Int = 0) {
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         pair.forEach { genre ->
-                            Card(
-                                modifier = Modifier.weight(1f).height(56.dp).clickable { query = genre },
-                                shape = RoundedCornerShape(12.dp),
-                                colors = CardDefaults.cardColors(containerColor = So.Elevated),
+                            GlassSectionCard(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(58.dp)
+                                    .clickable {
+                                        haptic(HapticFeedbackType.TextHandleMove)
+                                        query = genre
+                                    },
+                                contentPadding = 16.dp,
                             ) {
                                 Text(
-                                    genre, color = So.Text,
-                                    modifier = Modifier.padding(16.dp),
+                                    genre,
+                                    color = So.Text,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
                         if (pair.size == 1) Spacer(Modifier.weight(1f))
                     }
                 }
+                item { Spacer(Modifier.height(16.dp)) }
             }
             return@Column
         }
 
-        // v1.1.3: sticky category tabs — pinned in the fixed header
-        // area; the results area below shows only this category.
         val categories = listOf(
             "Songs" to tracks.size,
             "Albums" to albums.size,
@@ -290,11 +326,24 @@ fun SearchScreen(ui: SonoraUi, feeds: SearchFeedState, resetToken: Int = 0) {
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             items(categories, key = { it.first }) { (name, count) ->
+                val selected = category == name
                 FilterChip(
-                    selected = category == name,
-                    onClick = { category = name },
+                    selected = selected,
+                    onClick = {
+                        haptic(HapticFeedbackType.TextHandleMove)
+                        category = name
+                    },
                     label = { Text(if (count > 0) "$name ($count)" else name) },
+                    shape = RoundedCornerShape(50),
+                    border = FilterChipDefaults.filterChipBorder(
+                        enabled = true,
+                        selected = selected,
+                        borderColor = So.GlassBorder,
+                        selectedBorderColor = So.Accent,
+                    ),
                     colors = FilterChipDefaults.filterChipColors(
+                        containerColor = So.SurfaceGlass,
+                        labelColor = So.Text,
                         selectedContainerColor = So.Accent,
                         selectedLabelColor = So.OnAccent,
                     ),
@@ -325,86 +374,110 @@ fun SearchScreen(ui: SonoraUi, feeds: SearchFeedState, resetToken: Int = 0) {
             return@Column
         }
 
-        // v1.1.4: category switches fade through instead of cutting.
         androidx.compose.animation.AnimatedContent(
             targetState = category,
             transitionSpec = {
-                androidx.compose.animation.fadeIn(
-                    androidx.compose.animation.core.tween(180),
-                ) togetherWith androidx.compose.animation.fadeOut(
-                    androidx.compose.animation.core.tween(120),
-                )
+                if (animationsOn) {
+                    androidx.compose.animation.fadeIn(
+                        androidx.compose.animation.core.tween(180),
+                    ) togetherWith androidx.compose.animation.fadeOut(
+                        androidx.compose.animation.core.tween(120),
+                    )
+                } else {
+                    androidx.compose.animation.EnterTransition.None togetherWith
+                        androidx.compose.animation.ExitTransition.None
+                }
             },
             label = "searchCategory",
         ) { shownCategory ->
-        when (shownCategory) {
-            "Albums", "Playlists" -> {
-                val cards = if (shownCategory == "Albums") albums else playlists
-                LazyColumn(Modifier.fillMaxSize()) {
-                    items(cards, key = { it.key }) { album ->
-                        Row(
-                            Modifier.fillMaxWidth().clickable { ui.onAlbum(album) }
-                                .padding(horizontal = 16.dp, vertical = 8.dp)
-                                .animateItem(),
-                        ) {
-                            ArtworkImage(album.artworkUri, 48.dp)
-                            Spacer(Modifier.padding(horizontal = 6.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(album.name, color = So.Text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(
-                                    album.artist + " • " + SonoraLogic.sourceDisplayName(album.sourceType),
-                                    color = So.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
-                                )
+            when (shownCategory) {
+                "Albums", "Playlists" -> {
+                    val cards = if (shownCategory == "Albums") albums else playlists
+                    LazyColumn(Modifier.fillMaxSize()) {
+                        items(cards, key = { it.key }) { album ->
+                            GlassSurface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                                    .clickable {
+                                        haptic(HapticFeedbackType.TextHandleMove)
+                                        ui.onAlbum(album)
+                                    }
+                                    .animateItem(),
+                                shape = RoundedCornerShape(So.CardCorner),
+                            ) {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    ArtworkImage(album.artworkUri, 48.dp, corner = 10.dp)
+                                    Spacer(Modifier.padding(horizontal = 6.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        Text(album.name, color = So.Text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            album.artist + " • " + SonoraLogic.sourceDisplayName(album.sourceType),
+                                            color = So.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                            style = MaterialTheme.typography.bodySmall,
+                                        )
+                                    }
+                                }
                             }
                         }
+                        item { Spacer(Modifier.height(16.dp)) }
                     }
-                    item { Spacer(Modifier.height(16.dp)) }
                 }
-            }
-            "Artists" -> {
-                LazyColumn(Modifier.fillMaxSize()) {
-                    items(artists, key = { it.key }) { artist ->
-                        Row(
-                            Modifier.fillMaxWidth().clickable { ui.onArtist(artist) }
-                                .padding(horizontal = 16.dp, vertical = 8.dp)
-                                .animateItem(),
-                        ) {
-                            ArtworkImage(artist.artworkUri, 48.dp, 24.dp)
-                            Spacer(Modifier.padding(horizontal = 6.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(artist.name, color = So.Text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(
-                                    "${artist.trackCount} track(s) • " + SonoraLogic.sourceDisplayName(artist.sourceType),
-                                    color = So.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
-                                )
+                "Artists" -> {
+                    LazyColumn(Modifier.fillMaxSize()) {
+                        items(artists, key = { it.key }) { artist ->
+                            GlassSurface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                                    .clickable {
+                                        haptic(HapticFeedbackType.TextHandleMove)
+                                        ui.onArtist(artist)
+                                    }
+                                    .animateItem(),
+                                shape = RoundedCornerShape(So.CardCorner),
+                            ) {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    ArtworkImage(artist.artworkUri, 48.dp, 24.dp)
+                                    Spacer(Modifier.padding(horizontal = 6.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        Text(artist.name, color = So.Text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            "${artist.trackCount} track(s) • " + SonoraLogic.sourceDisplayName(artist.sourceType),
+                                            color = So.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                            style = MaterialTheme.typography.bodySmall,
+                                        )
+                                    }
+                                }
                             }
                         }
+                        item { Spacer(Modifier.height(16.dp)) }
                     }
-                    item { Spacer(Modifier.height(16.dp)) }
+                }
+                else -> {
+                    LazyColumn(Modifier.fillMaxSize()) {
+                        items(tracks, key = { it.id }) { track ->
+                            TrackRow(
+                                track = track,
+                                isCurrent = track.id == currentId,
+                                isPlaying = playingNow && track.id == currentId,
+                                isPending = track.id == pendingId,
+                                isFavorite = track.id in ui.favorites,
+                                onClick = { ui.onSearchPlay(track, query) },
+                                onOptions = { ui.onOptions(track) },
+                                modifier = Modifier.animateItem(),
+                            )
+                        }
+                        item { Spacer(Modifier.height(16.dp)) }
+                    }
                 }
             }
-            else -> {
-                LazyColumn(Modifier.fillMaxSize()) {
-                    items(tracks, key = { it.id }) { track ->
-                        TrackRow(
-                            track = track,
-                            isCurrent = track.id == currentId,
-                            isPlaying = playingNow && track.id == currentId,
-                            isPending = track.id == pendingId,
-                            isFavorite = track.id in ui.favorites,
-                            // v1.1.34: tapped song, then Trending
-                            // loop — never search order.
-                            onClick = { ui.onSearchPlay(track, query) },
-                            onOptions = { ui.onOptions(track) },
-                            modifier = Modifier.animateItem(),
-                        )
-                    }
-                    item { Spacer(Modifier.height(16.dp)) }
-                }
-            }
-        }
         }
     }
 }

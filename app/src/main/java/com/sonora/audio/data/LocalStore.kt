@@ -153,26 +153,29 @@ class LocalStore private constructor(context: Context) :
             .use { it.moveToFirst() }
 
     fun setFavorite(track: AudioTrack, fav: Boolean) {
-        if (fav) {
-            saveTrackPayload(track)
-            val cv = ContentValues().apply {
-                put("track_id", track.id); put("added_at", System.currentTimeMillis())
+        val db = writableDatabase
+        db.beginTransactionNonExclusive()
+        try {
+            if (fav) {
+                if (track.sourceType != SourceTypes.LOCAL) {
+                    db.insertWithOnConflict("track_payloads", null, trackPayloadValues(track), SQLiteDatabase.CONFLICT_REPLACE)
+                }
+                val cv = ContentValues().apply {
+                    put("track_id", track.id); put("added_at", System.currentTimeMillis())
+                }
+                db.insertWithOnConflict("favorites", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            } else {
+                db.delete("favorites", "track_id=?", arrayOf(track.id))
             }
-            writableDatabase.insertWithOnConflict("favorites", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-        } else {
-            writableDatabase.delete("favorites", "track_id=?", arrayOf(track.id))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
     }
 
     // ---------- playlists ----------
 
     fun playlists(): List<PlaylistInfo> {
-        // v1.1.9 (user order): the user's playlists list A→Z by
-        // name (case-insensitive) — sorted HERE, at the single store
-        // read every listing uses (Home "Your playlists", Library
-        // Playlists, Add-to-Playlist rows), so the ordering is
-        // identical everywhere. Playlist CONTENTS keep their own
-        // order; only the list of playlists is alphabetical.
         val out = ArrayList<PlaylistInfo>()
         val sql = "SELECT p.id, p.name, p.created_at, (SELECT COUNT(*) FROM playlist_tracks t WHERE t.playlist_id=p.id)" +
             " FROM playlists p ORDER BY p.name COLLATE NOCASE ASC, p.id ASC"
@@ -184,20 +187,20 @@ class LocalStore private constructor(context: Context) :
 
     /** v1.1.9: rename in place — the one record every listing reads. */
     fun renamePlaylist(id: Long, name: String) {
-        val cv = ContentValues().apply { put("name", name) }
+        val clean = name.trim().ifBlank { return }
+        val cv = ContentValues().apply { put("name", clean) }
         writableDatabase.update("playlists", cv, "id=?", arrayOf(id.toString()))
     }
 
     fun createPlaylist(name: String): Long {
+        val clean = name.trim().ifBlank { "Playlist" }
         val cv = ContentValues().apply {
-            put("name", name); put("created_at", System.currentTimeMillis())
+            put("name", clean); put("created_at", System.currentTimeMillis())
         }
         return writableDatabase.insert("playlists", null, cv)
     }
 
     fun deletePlaylist(id: Long) {
-        // v1.1.9 (AUDIT P2-1): one transaction — a process death
-        // between the two deletes used to leave orphaned rows.
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -209,24 +212,20 @@ class LocalStore private constructor(context: Context) :
         }
     }
 
-    /**
-     * v1.1.9 (AUDIT P2-1): create + initial population as ONE
-     * transaction, so a playlist is never born half-populated (the
-     * Add-to-Playlist create flow and the queue "Save as playlist"
-     * flow previously ran create and each add as separate writes).
-     * Returns the new playlist id, or -1 on failure.
-     */
     fun createPlaylistWithTracks(name: String, tracks: List<AudioTrack>): Long {
+        val clean = name.trim().ifBlank { "Playlist" }
         val db = writableDatabase
         db.beginTransaction()
         try {
             val cv = ContentValues().apply {
-                put("name", name); put("created_at", System.currentTimeMillis())
+                put("name", clean); put("created_at", System.currentTimeMillis())
             }
             val id = db.insert("playlists", null, cv)
             if (id < 0) return -1
             tracks.forEachIndexed { index, track ->
-                saveTrackPayload(track)
+                if (track.sourceType != SourceTypes.LOCAL) {
+                    db.insertWithOnConflict("track_payloads", null, trackPayloadValues(track), SQLiteDatabase.CONFLICT_REPLACE)
+                }
                 val row = ContentValues().apply {
                     put("playlist_id", id); put("track_id", track.id); put("position", index)
                 }
@@ -249,15 +248,24 @@ class LocalStore private constructor(context: Context) :
     }
 
     fun addToPlaylist(playlistId: Long, track: AudioTrack) {
-        saveTrackPayload(track)
-        val pos = readableDatabase.query(
-            "playlist_tracks", arrayOf("COALESCE(MAX(position),-1)"), "playlist_id=?",
-            arrayOf(playlistId.toString()), null, null, null,
-        ).use { c -> if (c.moveToFirst()) c.getInt(0) + 1 else 0 }
-        val cv = ContentValues().apply {
-            put("playlist_id", playlistId); put("track_id", track.id); put("position", pos)
+        val db = writableDatabase
+        db.beginTransactionNonExclusive()
+        try {
+            if (track.sourceType != SourceTypes.LOCAL) {
+                db.insertWithOnConflict("track_payloads", null, trackPayloadValues(track), SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            val pos = db.query(
+                "playlist_tracks", arrayOf("COALESCE(MAX(position),-1)"), "playlist_id=?",
+                arrayOf(playlistId.toString()), null, null, null,
+            ).use { c -> if (c.moveToFirst()) c.getInt(0) + 1 else 0 }
+            val cv = ContentValues().apply {
+                put("playlist_id", playlistId); put("track_id", track.id); put("position", pos)
+            }
+            db.insertWithOnConflict("playlist_tracks", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
-        writableDatabase.insertWithOnConflict("playlist_tracks", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
     }
 
     fun removeFromPlaylist(playlistId: Long, trackId: String) {
@@ -270,16 +278,23 @@ class LocalStore private constructor(context: Context) :
     // ---------- history ----------
 
     fun recordPlay(track: AudioTrack) {
-        saveTrackPayload(track)
-        val cv = ContentValues().apply {
-            put("track_id", track.id); put("played_at", System.currentTimeMillis())
-        }
         val db = writableDatabase
-        db.insert("history", null, cv)
-        // Keep history bounded so queries and DB size stay flat.
-        db.execSQL(
-            "DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY played_at DESC LIMIT 500)",
-        )
+        db.beginTransactionNonExclusive()
+        try {
+            if (track.sourceType != SourceTypes.LOCAL) {
+                db.insertWithOnConflict("track_payloads", null, trackPayloadValues(track), SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            val cv = ContentValues().apply {
+                put("track_id", track.id); put("played_at", System.currentTimeMillis())
+            }
+            db.insert("history", null, cv)
+            db.execSQL(
+                "DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY played_at DESC LIMIT 500)",
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     /** Recently played track ids, most recent first, de-duplicated. */
@@ -363,16 +378,23 @@ class LocalStore private constructor(context: Context) :
 
     // ---------- EQ presets (Phase 6, custom) ----------
 
+    private fun safeEqFloat(v: Float, lo: Float = -12f, hi: Float = 12f): Float =
+        if (v.isFinite()) v.coerceIn(lo, hi) else 0f
+
     fun customEqPresets(): List<EqPreset> {
         val out = ArrayList<EqPreset>()
         readableDatabase.query("eq_presets", null, null, null, null, null, "name ASC").use { c ->
             while (c.moveToNext()) {
-                val bands = c.getString(2).split(",").mapNotNull { it.toFloatOrNull() }.toMutableList()
+                val bands = c.getString(2).split(",")
+                    .mapNotNull { it.toFloatOrNull()?.takeIf { f -> f.isFinite() }?.coerceIn(-12f, 12f) }
+                    .toMutableList()
                 while (bands.size < 10) bands += 0f
                 out += EqPreset(
                     id = c.getLong(0), name = c.getString(1), isBuiltIn = false,
-                    bandGainsDb = bands.take(10), preampDb = c.getDouble(3).toFloat(),
-                    bassBoost = c.getInt(4), virtualizer = c.getInt(5),
+                    bandGainsDb = bands.take(10),
+                    preampDb = safeEqFloat(c.getDouble(3).toFloat()),
+                    bassBoost = c.getInt(4).coerceIn(0, 1000),
+                    virtualizer = c.getInt(5).coerceIn(0, 1000),
                 )
             }
         }
@@ -380,15 +402,18 @@ class LocalStore private constructor(context: Context) :
     }
 
     fun saveCustomEqPreset(preset: EqPreset): Long {
-        val cv = ContentValues().apply {
-            put("name", preset.name)
-            put("bands", preset.bandGainsDb.joinToString(",") { it.toString() })
-            put("preamp", preset.preampDb.toDouble())
-            put("bass", preset.bassBoost)
-            put("virt", preset.virtualizer)
+        val safeBands = (0 until 10).map { idx ->
+            safeEqFloat(preset.bandGainsDb.getOrElse(idx) { 0f })
         }
-        // Same name overwrites — presets are identified by name in the UI.
-        val existing = customEqPresets().firstOrNull { it.name.equals(preset.name, ignoreCase = true) }
+        val safePreamp = safeEqFloat(preset.preampDb)
+        val cv = ContentValues().apply {
+            put("name", preset.name.trim().ifBlank { "Custom" })
+            put("bands", safeBands.joinToString(",") { it.toString() })
+            put("preamp", safePreamp.toDouble())
+            put("bass", preset.bassBoost.coerceIn(0, 1000))
+            put("virt", preset.virtualizer.coerceIn(0, 1000))
+        }
+        val existing = customEqPresets().firstOrNull { it.name.equals(preset.name.trim(), ignoreCase = true) }
         return if (existing != null) {
             writableDatabase.update("eq_presets", cv, "id=?", arrayOf(existing.id.toString()))
             existing.id

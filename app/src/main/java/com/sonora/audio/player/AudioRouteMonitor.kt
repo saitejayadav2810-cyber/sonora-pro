@@ -9,17 +9,18 @@ import android.os.Build
 import com.sonora.audio.data.DiagLog
 import com.sonora.audio.data.DspLogic
 import com.sonora.audio.data.SettingsStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Per-output routing (Phase 6): watches audio devices, classifies the
  * active output (SPEAKER / WIRED_HEADSET / BLUETOOTH / USB_DAC), applies
- * the per-route EQ preset when the setting is on, and evaluates USB DAC
- * bit-perfect support via getDirectProfilesForAttributes (API 34+).
- *
- * Bit-perfect honesty note: this app sets the DSP-bypass flag + badge
- * when a direct profile exists for media attributes on a USB route. It
- * does not claim a vendor direct-output path beyond ExoPlayer's normal
- * AudioTrack rendering — see README known limits.
+ * the per-route EQ preset when the setting is on without stalling Main,
+ * and evaluates USB DAC bit-perfect support via getDirectProfilesForAttributes (API 34+).
  */
 class AudioRouteMonitor(
     context: Context,
@@ -29,6 +30,8 @@ class AudioRouteMonitor(
     private val audioManager =
         context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var presetJob: Job? = null
     private var callback: AudioDeviceCallback? = null
 
     fun start() {
@@ -43,6 +46,8 @@ class AudioRouteMonitor(
     }
 
     fun stop() {
+        presetJob?.cancel()
+        presetJob = null
         callback?.let { audioManager.unregisterAudioDeviceCallback(it) }
         callback = null
     }
@@ -57,10 +62,6 @@ class AudioRouteMonitor(
         if (route != previous) {
             DiagLog.log("route", "Output route: $route (bit-perfect active: ${DspRuntime.bitPerfectActive.value})")
             if (settings.autoSwitchEqRoute) applyRoutePreset(route)
-            // v1.1.18: the hearing profile + Tone dials are stored
-            // per route — swap the live state to the new route's.
-            // v1.1.19: the overall effects switch is per route too
-            // (Speaker defaults OFF; other outputs default ON).
             DspRuntime.loadEffectsFrom(settings, route)
             DspRuntime.loadHearingFrom(settings, route)
             DiagLog.log("route", "Overall equalizer effects for $route: ${DspRuntime.effectsEnabled}")
@@ -71,10 +72,22 @@ class AudioRouteMonitor(
     private fun applyRoutePreset(route: String) {
         val name = settings.routePresetName(route)
         if (name.isBlank()) return
-        val all = DspLogic.BUILT_IN_PRESETS + store.customEqPresets()
-        val preset = all.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: return
-        DspRuntime.applyPreset(preset, settings)
-        DiagLog.log("route", "Applied EQ preset '${preset.name}' for $route")
+        val builtIn = DspLogic.BUILT_IN_PRESETS.firstOrNull { it.name.equals(name, ignoreCase = true) }
+        if (builtIn != null) {
+            DspRuntime.applyPreset(builtIn, settings)
+            DiagLog.log("route", "Applied EQ preset '${builtIn.name}' for $route")
+            return
+        }
+        presetJob?.cancel()
+        presetJob = scope.launch {
+            val custom = withContext(Dispatchers.IO) {
+                runCatching { store.customEqPresets() }.getOrDefault(emptyList())
+            }
+            if (DspRuntime.route.value != route) return@launch
+            val preset = custom.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: return@launch
+            DspRuntime.applyPreset(preset, settings)
+            DiagLog.log("route", "Applied custom EQ preset '${preset.name}' for $route")
+        }
     }
 
     private fun currentRoute(): String {

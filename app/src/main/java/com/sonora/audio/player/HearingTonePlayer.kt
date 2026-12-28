@@ -1,71 +1,141 @@
 package com.sonora.audio.player
 
+import android.media.AudioAttributes
 import android.media.MediaPlayer
+import android.os.Handler
+import android.os.Looper
 import com.sonora.audio.data.DiagLog
 import com.sonora.audio.data.DspLogic
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * v1.1.18: plays the Adaptive Hearing test beeps.
+ * v1.1.18 / Pro: plays the Adaptive Hearing test beeps.
  *
- * Mechanism (chosen deliberately, documented in AUDIT_v1118): the
- * beeps are generated as stereo WAV bytes by the pure
- * [DspLogic.hearingToneWavBytes] (one channel driven, the other
- * digital silence; stepped levels; peak hard-capped) and played
- * through a DEDICATED [MediaPlayer] — NOT through the playback
- * service's ExoPlayer. Two reasons:
- *  1. The test must never hijack the user's queue: the session
- *     player keeps its queue and state untouched while beeps play.
- *  2. The beeps must be RAW: ExoPlayer's sink carries the app's
- *     whole DSP chain (EQ, the hearing layer itself), so a beep
- *     routed there would measure the chain's settings, not the
- *     user's ears. A plain MediaPlayer reaches the output through
- *     the system mixer only.
- *
- * One beep at a time; [play] replaces any beep still sounding.
+ * Beeps are generated as stereo WAV bytes (one channel driven, the other digital
+ * silence; stepped levels; peak hard-capped) and played through a DEDICATED [MediaPlayer]
+ * with MUSIC usage attributes so they reach output through the system mixer without the
+ * app DSP chain. WAV synthesis, disk I/O, and [MediaPlayer.prepare] run on a dedicated
+ * background worker thread with generation tokens so rapid UI taps never overlap or stall Main.
  */
 class HearingTonePlayer(private val cacheDir: File) {
 
+    private val lock = Any()
     private var player: MediaPlayer? = null
     private val beepFile = File(cacheDir, "hearing_beep.wav")
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val generation = AtomicLong(0L)
+    private val executor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "sonora-hearing-tone").apply { isDaemon = true }
+    }
 
-    /** Plays one beep; [onDone] fires on completion or failure. */
+    /** Plays an uncalibrated single beep (legacy signature); [onDone] runs on Main. */
     fun play(freqHz: Int, ear: Int, levelDb: Float, onDone: () -> Unit) {
-        stop()
-        try {
-            beepFile.writeBytes(DspLogic.hearingToneWavBytes(freqHz, ear, levelDb))
-            val mp = MediaPlayer()
-            player = mp
-            mp.setDataSource(beepFile.absolutePath)
-            mp.setOnCompletionListener {
-                if (player === it) player = null
+        playBytes(freqHz, ear, levelDb, onDone) {
+            DspLogic.hearingToneWavBytes(freqHz, ear, levelDb)
+        }
+    }
+
+    /** Plays an ISO-226 calibrated 3-pulse stimulus burst at [hlDb]; [onDone] runs on Main. */
+    fun playCalibrated(freqHz: Int, ear: Int, hlDb: Float, onDone: () -> Unit) {
+        playBytes(freqHz, ear, hlDb, onDone) {
+            DspLogic.hearingCalibratedPulseWavBytes(freqHz, ear, hlDb)
+        }
+    }
+
+    private fun playBytes(
+        freqHz: Int,
+        ear: Int,
+        levelDb: Float,
+        onDone: () -> Unit,
+        generator: () -> ByteArray,
+    ) {
+        stopPlayerOnly()
+        val token = generation.incrementAndGet()
+        executor.execute {
+            if (generation.get() != token) return@execute
+            var mp: MediaPlayer? = null
+            try {
+                val bytes = generator()
+                if (generation.get() != token) return@execute
+                beepFile.writeBytes(bytes)
+                if (generation.get() != token) return@execute
+                mp = MediaPlayer().apply {
+                    setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build(),
+                    )
+                    setDataSource(beepFile.absolutePath)
+                    setOnCompletionListener { finished ->
+                        synchronized(lock) {
+                            if (player === finished) player = null
+                        }
+                        runCatching { finished.release() }
+                        mainHandler.post(onDone)
+                    }
+                    setOnErrorListener { failed, _, _ ->
+                        synchronized(lock) {
+                            if (player === failed) player = null
+                        }
+                        runCatching { failed.release() }
+                        mainHandler.post(onDone)
+                        true
+                    }
+                    prepare()
+                }
+                val startNow = synchronized(lock) {
+                    if (generation.get() != token) {
+                        false
+                    } else {
+                        player?.let { old ->
+                            runCatching { if (old.isPlaying) old.stop() }
+                            runCatching { old.release() }
+                        }
+                        player = mp
+                        true
+                    }
+                }
+                if (startNow) {
+                    mp.start()
+                } else {
+                    runCatching { mp.release() }
+                }
+            } catch (t: Throwable) {
+                runCatching { mp?.release() }
+                if (generation.get() == token) {
+                    stopPlayerOnly()
+                    DiagLog.log(
+                        "hearing",
+                        "beep failed (${freqHz}Hz ear=$ear level=$levelDb): " +
+                            "${t.javaClass.simpleName}: ${t.message}",
+                    )
+                    mainHandler.post(onDone)
+                }
+            }
+        }
+    }
+
+    private fun stopPlayerOnly() {
+        synchronized(lock) {
+            player?.let {
+                runCatching { if (it.isPlaying) it.stop() }
                 runCatching { it.release() }
-                onDone()
             }
-            mp.setOnErrorListener { p, _, _ ->
-                if (player === p) player = null
-                runCatching { p.release() }
-                onDone()
-                true
-            }
-            mp.prepare()
-            mp.start()
-        } catch (t: Throwable) {
-            stop()
-            DiagLog.log(
-                "hearing",
-                "beep failed (${freqHz}Hz ear=$ear level=$levelDb): " +
-                    "${t.javaClass.simpleName}: ${t.message}",
-            )
-            onDone()
+            player = null
         }
     }
 
     fun stop() {
-        player?.let {
-            runCatching { if (it.isPlaying) it.stop() }
-            runCatching { it.release() }
-        }
-        player = null
+        generation.incrementAndGet()
+        stopPlayerOnly()
+    }
+
+    fun release() {
+        stop()
+        runCatching { beepFile.delete() }
+        runCatching { executor.shutdownNow() }
     }
 }

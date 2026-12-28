@@ -49,47 +49,23 @@ class PlayerController(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var sleepJob: Job? = null
     private var crossfadeJob: Job? = null
+    private var pollJob: Job? = null
     private var watchdogJob: Job? = null
     private var connectTimeoutJob: Job? = null
+    private var consecutiveErrors = 0
+    private var pausedRestorePending = false
 
-    // ---------- v1.1.9 connection lifecycle (AUDIT P0-1/P0-2/P0-3) ----------
+    fun hasActivePlayback(): Boolean =
+        _isPlaying.value || (_queue.value.isNotEmpty() && controller?.playWhenReady == true)
 
-    /**
-     * Successful-connect counter. The UI keys its persisted-queue
-     * restore on this: restore waits for BOTH the saved payload and
-     * a live connection, however long either takes (P1-3).
-     */
     val connectedGeneration = MutableStateFlow(0)
-
-    /**
-     * Set by the app layer: re-resolves a track's stream URL at play
-     * time (Saavn signed links go stale — AUDIT P1-1). Wired to
-     * MusicRepository.refreshStreamTrack.
-     *
-     * v1.1.17: the repository's refresh is now freshness-aware —
-     * a URL fetched within SonoraLogic.STREAM_URL_FRESH_MS comes
-     * back with NO network call, so the serial awaits that used to
-     * gate every tap (setSingleItemAndPlay, the error retry) are
-     * instant in the common case and only genuinely stale links
-     * pay a round trip.
-     */
     var trackRefresher: (suspend (AudioTrack) -> AudioTrack)? = null
-
-    /**
-     * v1.1.17: the FORCED variant, wired to
-     * MusicRepository.refreshStreamTrack(force = true) and used
-     * ONLY by the playback-error path. A link that just failed is
-     * re-resolved even when its fetch stamp looks young — the
-     * freshness window must never suppress the self-heal.
-     */
     var trackForceRefresher: (suspend (AudioTrack) -> AudioTrack)? = null
 
-    /** A play request waiting for a (re)connection, with its generation. */
     private data class PendingPlay(
         val tracks: List<AudioTrack>,
         val index: Int,
         val generation: Int,
-        // v1.1.34: loop context survives the connect stash.
         val loopContext: Boolean = false,
         val loopStartIndex: Int = 0,
         val contextLabel: String? = null,
@@ -99,23 +75,10 @@ class PlayerController(
     private var pendingRecovery: PendingPlay? = null
     private var pendingRestore: Triple<List<AudioTrack>, Int, Long>? = null
 
-    /** Bumped by every intentional playback action; a watchdog armed
-     *  by an older tap must never judge a newer action's state. */
     private var playGeneration = 0
     private var recoveryAttempts = 0
     private var positionAtDisconnectMs = 0L
 
-    // ---------- v1.1.18 (Workstream B): burst coalescing + work ownership ----------
-
-    /**
-     * Monotonic counter of the queue's structural identity: bumped
-     * by EVERY queue change (playQueue, restore, context swap,
-     * add/remove/move/clear). Background work that was launched
-     * against an older queue (the post-tap URL refresh pass) must
-     * present the generation it was launched for; a mismatch means
-     * the user has moved on and the work is dropped, never applied
-     * to a queue it no longer describes.
-     */
     private var queueGenerationCounter = 0
     val queueGeneration: Int get() = queueGenerationCounter
 
@@ -124,18 +87,13 @@ class PlayerController(
         onQueueChanged?.invoke()
     }
 
-    /** Wall-clock (uptime) stamp of the most recent transport command. */
     @Volatile private var lastCommandAtMs = 0L
-
-    /** Media-item transitions observed since process start (watchdog gating). */
     private var transitionCounter = 0
 
     private fun noteCommand() {
         lastCommandAtMs = android.os.SystemClock.uptimeMillis()
     }
 
-    // Transport burst state (SonoraLogic.BurstGate owns the timing
-    // decisions; this class owns the pending target).
     private val burstGate = SonoraLogic.BurstGate()
     private var burstBaseIndex = -1
     private var burstSteps = 0
@@ -146,13 +104,6 @@ class PlayerController(
     private var settleJob: Job? = null
     private var errorRetryJob: Job? = null
 
-    /**
-     * Kills every piece of pending burst/async transport work. Any
-     * intentional action that is NOT itself a coalesced step calls
-     * this (via invalidateVerification or playQueue): a pause, a
-     * fresh queue or a queue edit must never be followed seconds
-     * later by a stale dispatch or a ghost error-retry command.
-     */
     private fun cancelBurstWork() {
         burstDispatchJob?.cancel()
         burstDispatchJob = null
@@ -166,14 +117,6 @@ class PlayerController(
         settleJob = null
     }
 
-    // v1.1.34: queue-context loop. A list tap (Search->Trending,
-    // Trending, album/movie/playlist/library) loops its queue:
-    // last -> loopStartIndex, Previous wraps first -> last.
-    // [loopStartIndex] is 1 for Search (tapped song before the
-    // trending loop), 0 elsewhere. The user's repeat setting is
-    // untouched; the loop behaves as repeat-all for this queue
-    // only (effective repeat pushed to the player, UI repeat
-    // state stays the user's).
     private val _loopContext = MutableStateFlow(false)
     val loopContext: StateFlow<Boolean> = _loopContext
     private val _loopStartIndex = MutableStateFlow(0)
@@ -188,45 +131,22 @@ class PlayerController(
         )
     }
 
-    /** Saavn ids already given their one error-time URL refresh. */
     private val errorRefreshAttempted = mutableSetOf<String>()
-
-    // ---------- v1.1.31: manual queue block, shuffle bag, history ----------
-
-    /**
-     * Exclusive end index of the manual queue block (Play next /
-     * Add to queue songs) sitting right after the current song,
-     * or -1 when no manual block exists. Manual songs keep tap
-     * order and play before the remaining context.
-     */
     private val _manualBlockEnd = MutableStateFlow(-1)
     val manualBlockEnd: StateFlow<Int> = _manualBlockEnd
 
-    /** Human label of where playback started (playlist, search…). */
     private val _contextLabel = MutableStateFlow("")
     val contextLabel: StateFlow<String> = _contextLabel
     fun setContextLabel(label: String) { _contextLabel.value = label }
 
-    /** Indices actually played, oldest first (shuffle Previous). */
     private val playHistory = mutableListOf<Int>()
-
-    /** Indices already played in the current shuffle bag cycle. */
     private val shufflePlayed = mutableSetOf<Int>()
-
-    /** Error refresh attempts per track id (v1.1.31: budget of 2). */
     private val errorRefreshCounts = mutableMapOf<String, Int>()
-
     private var stallJob: Job? = null
 
-    /** Fired once when the queue truly ends (autoplay similar hook). */
     var onQueueEnded: (() -> Unit)? = null
     private var queueEndedFiredFor = -1
 
-    /**
-     * True after the user explicitly emptied the queue (Clear queue,
-     * or removing the last item) until the UI's persistence layer
-     * consumes it by deleting the saved queue (AUDIT P1-2).
-     */
     @Volatile var queueExplicitlyCleared: Boolean = false
         private set
 
@@ -236,7 +156,6 @@ class PlayerController(
         return was
     }
 
-    /** Generation bump + watchdog cancel ONLY (no burst cancel). */
     private fun bumpVerification() {
         playGeneration++
         watchdogJob?.cancel()
@@ -244,22 +163,13 @@ class PlayerController(
 
     private fun invalidateVerification() {
         bumpVerification()
-        // v1.1.18: an intentional action also retires any pending
-        // coalesced dispatch and settle check — the newest action
-        // owns the player outright. Coalesced steps (next /
-        // previous / playAt) use bumpVerification() instead: their
-        // own pending intent must survive their arrival.
+        navigatingHistory = false
         cancelBurstWork()
     }
 
     /** Health is a LIVE session, never a non-null field (P0-1). */
     fun isConnected(): Boolean = controller?.isConnected() == true
 
-    /**
-     * The current controller if its session is actually alive; a
-     * zombie (non-null but disconnected) is torn down and a fresh
-     * connect is started, and null is returned.
-     */
     private fun liveController(): MediaController? {
         val c = controller ?: return null
         if (c.isConnected()) return c
@@ -273,7 +183,6 @@ class PlayerController(
         return null
     }
 
-    /** Central entry every playback path uses before touching the player. */
     fun ensureConnected(reason: String) {
         val c = controller
         when {
@@ -291,7 +200,7 @@ class PlayerController(
                 )
                 connect()
             }
-            else -> Unit // a connect handshake is already in flight
+            else -> Unit
         }
     }
 
@@ -307,33 +216,19 @@ class PlayerController(
         _isPlaying.value = false
     }
 
-    /**
-     * Media3 tells us when the session dies (service destroyed while
-     * this process lived). Before v1.1.9 nothing listened, so the
-     * released controller object was kept forever and every later
-     * tap wrote optimistic UI state into it (P0-1).
-     */
     private val controllerListener = object : MediaController.Listener {
         override fun onDisconnected(c: MediaController) {
             if (released) return
-            if (controller !== c && controller != null) return // a stale instance, not ours
+            if (controller !== c && controller != null) return
             com.sonora.audio.data.DiagLog.log(
                 "player",
                 "MediaController DISCONNECTED (id=${System.identityHashCode(c)}) — " +
                     "clearing controller, _isPlaying reset",
             )
             teardownZombie(c)
-            // Rebuild promptly; the pending-play / reconcile paths in
-            // the connect success handler restore truth on arrival.
-            // v1.1.10: EXCEPT after a Recents swipe — onTaskRemoved
-            // stopped the service on purpose (full-stop contract),
-            // and reviving it here would resurrect playback the user
-            // just killed. The latch clears on the next real launch.
             scope.launch {
                 delay(300)
-                if (!released && controller == null &&
-                    !PlaybackService.swipedAway
-                ) {
+                if (!released && controller == null && !PlaybackService.swipedAway) {
                     connect()
                 } else if (PlaybackService.swipedAway) {
                     com.sonora.audio.data.DiagLog.log(
@@ -354,27 +249,9 @@ class PlayerController(
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying: StateFlow<Boolean> = _isPlaying
 
-    /**
-     * v1.1.17 (Workstream B): the track a play tap has asked for
-     * whose sound has not started yet. Set synchronously at the
-     * tap (playQueue / playAt), cleared the moment that track is
-     * heard playing (the snapshot poll sees it playing with a
-     * positive position), on a playback error for it, or when a
-     * newer action supersedes it. Rows render a small progress
-     * indicator for exactly this id, so a tap is acknowledged
-     * instantly and the list never sits frozen-looking while a
-     * stream opens.
-     */
     private val _pendingTrackId = MutableStateFlow<String?>(null)
     val pendingTrackId: StateFlow<String?> = _pendingTrackId
 
-    /**
-     * v1.1.17: the tap-to-sound instrument. Armed by playQueue /
-     * playAt with the tapped track id and an uptime stamp; the
-     * snapshot poll discharges it into a DiagLog line the first
-     * time the tapped track is observed playing past position 0.
-     * Pure arithmetic lives in SonoraLogic.tapToSoundMs.
-     */
     private var tapMarkId: String? = null
     private var tapMarkAtMs: Long = 0L
 
@@ -393,7 +270,6 @@ class PlayerController(
     private val _speed = MutableStateFlow(settings.defaultSpeed)
     val speed: StateFlow<Float> = _speed
 
-    /** Epoch ms when the sleep timer fires; 0 = no timer. */
     private val _sleepDeadline = MutableStateFlow(0L)
     val sleepDeadline: StateFlow<Long> = _sleepDeadline
 
@@ -401,16 +277,8 @@ class PlayerController(
     val sleepAtTrackEnd: StateFlow<Boolean> = _sleepAtTrackEnd
 
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
-    /** One-shot user messages (e.g. "File missing — skipped"). */
     val messages: SharedFlow<String> = _messages
 
-    /**
-     * v1.1.3: the playing stream's REAL format, read from the player's
-     * own track Format on every track change. Streams (e.g. Saavn AAC)
-     * often carry sample rate / channel count only here, not in the
-     * catalog payload — the quality chip and Audio Info read these
-     * instead of showing blanks. All zeros = nothing known yet.
-     */
     data class LiveFormat(
         val sampleRateHz: Int = 0,
         val channelCount: Int = 0,
@@ -420,25 +288,12 @@ class PlayerController(
     private val _liveFormat = MutableStateFlow(LiveFormat())
     val liveFormat: StateFlow<LiveFormat> = _liveFormat
 
-    /**
-     * v1.1.16: the playhead as pure data. MediaController methods
-     * may only be called from the controller's application-looper
-     * (main) thread; background readers must never call them
-     * directly ("MediaController method is called from a wrong
-     * thread"). This flow is the sanctioned bridge: the poll
-     * below runs on this class's main-dispatcher scope — the
-     * same thread every other controller call in the app is made
-     * from — and any reader takes the snapshot value instead of
-     * touching the controller. KEPT in v1.1.17 after the karaoke
-     * removal because the same 250 ms poll discharges the
-     * tap-to-sound instrument and the pending-row indicator
-     * (Workstream A/B), which are player features.
-     */
     private val _playbackSnapshot = MutableStateFlow(PlaybackSnapshot(null, 0L))
     val playbackSnapshot: StateFlow<PlaybackSnapshot> = _playbackSnapshot
 
-    init {
-        scope.launch {
+    private fun startPollLoop() {
+        if (pollJob?.isActive == true) return
+        pollJob = scope.launch {
             while (true) {
                 delay(250)
                 val c = controller
@@ -453,17 +308,10 @@ class PlayerController(
                     PlaybackSnapshot(null, 0L)
                 }
                 if (snap != _playbackSnapshot.value) _playbackSnapshot.value = snap
-                // v1.1.17: discharge the tap-to-sound instrument
-                // and the pending indicator from the same poll —
-                // the first tick that sees the tapped track
-                // actually playing (position past 0) is "first
-                // sound". A mark whose track is no longer current
-                // was superseded by a newer action and dies quietly.
                 val markId = tapMarkId
                 if (markId != null) {
                     when {
-                        snap.trackId == markId && _isPlaying.value &&
-                            snap.positionMs > 0L -> {
+                        snap.trackId == markId && _isPlaying.value && snap.positionMs > 0L -> {
                             com.sonora.audio.data.DiagLog.log(
                                 "player",
                                 "tap-to-sound: " +
@@ -471,15 +319,11 @@ class PlayerController(
                                     "for $markId (tap -> first sound)",
                             )
                             tapMarkId = null
-                            if (_pendingTrackId.value == markId) {
-                                _pendingTrackId.value = null
-                            }
+                            if (_pendingTrackId.value == markId) _pendingTrackId.value = null
                         }
                         snap.trackId != null && snap.trackId != markId -> {
                             tapMarkId = null
-                            if (_pendingTrackId.value == markId) {
-                                _pendingTrackId.value = null
-                            }
+                            if (_pendingTrackId.value == markId) _pendingTrackId.value = null
                         }
                     }
                 }
@@ -487,36 +331,31 @@ class PlayerController(
         }
     }
 
-    /** Set by the UI layer: persist queue + record history. */
     var onTrackStarted: ((AudioTrack) -> Unit)? = null
     var onQueueChanged: (() -> Unit)? = null
-
-    /** Set by the app layer (Phase 7): returns a local file URI for a cached track, or null. */
     var cachedUriFor: ((AudioTrack) -> String?)? = null
 
-    /** One-line user message through the existing snackbar channel. */
     fun notifyUser(message: String) {
         _messages.tryEmit(message)
     }
 
-    /** Single-item mode: gapless off OR crossfade on (crossfade disables gapless, per spec). */
-    private fun computeSingleMode(): Boolean = !settings.gapless || settings.crossfadeSec > 0
+    private fun computeSingleMode(): Boolean = !settings.gapless || cachedCrossfadeSec > 0
 
-    private var singleMode: Boolean = computeSingleMode()
+    private var singleMode: Boolean = !settings.gapless || settings.crossfadeSec > 0
 
     init {
-        // v1.1.3 (item 18A): notification Next/Previous bridge. In
-        // single-item mode the player timeline holds ONE item, so
-        // ExoPlayer never advertises seek-to-next and Media3's
-        // default notification drops the Next button. The service
-        // pins session-command buttons in that mode; they land here.
         NotificationNavBridge.onNext = { next() }
         NotificationNavBridge.onPrevious = { previous() }
+        startPollLoop()
     }
 
-    /** Keeps the media notification's button set matched to the timeline shape. */
+    /** Keeps the media notification's button set and availability matched to the queue/timeline shape. */
     private fun pushTimelineMode() {
-        NotificationNavBridge.setSingleItemTimeline(singleMode)
+        val qSize = _queue.value.size
+        val idx = _currentIndex.value
+        val canNext = qSize > 0 && ((_shuffle.value && qSize > 1) || wrapAll() || idx in 0 until qSize - 1)
+        val canPrevious = qSize > 0 && ((_shuffle.value && playHistory.isNotEmpty()) || wrapAll() || idx > 0)
+        NotificationNavBridge.setSingleItemTimeline(singleMode, canNext, canPrevious)
     }
 
     val currentTrack: AudioTrack?
@@ -526,15 +365,11 @@ class PlayerController(
     private var released = false
 
     fun connect() {
-        // v1.1.9 (AUDIT P0-2): connect() is REVERSIBLE. release()
-        // used to be terminal while its owner (the process-wide
-        // AppContainer) can outlive the finished activity — a later
-        // launch in the same process then inherited a permanently
-        // dead controller. A fresh connect() is a new UI owner
-        // explicitly taking the controller, so it clears the flag.
         released = false
-        // v1.1.9 (AUDIT P0-1): a non-null controller is NOT proof of
-        // connection. A dead one is torn down, never early-returned on.
+        NotificationNavBridge.onNext = { next() }
+        NotificationNavBridge.onPrevious = { previous() }
+        startPollLoop()
+        refreshCrossfadeSetting()
         controller?.let { existing ->
             if (existing.isConnected()) return
             com.sonora.audio.data.DiagLog.log(
@@ -549,8 +384,6 @@ class PlayerController(
             .setListener(controllerListener)
             .buildAsync()
         controllerFuture = future
-        // v1.1.9 (AUDIT P2-5): a handshake that neither succeeds nor
-        // fails must not block every later connect forever.
         connectTimeoutJob?.cancel()
         connectTimeoutJob = scope.launch {
             delay(10_000)
@@ -570,13 +403,6 @@ class PlayerController(
                 controller = c
                 connectAttempts = 0
                 com.sonora.audio.data.DiagLog.log("player", "MediaController connected")
-                // v1.1.7: prove the session accepted this controller
-                // WITH playback commands. MediaController gates every
-                // command on availableCommands; the v1.1.3–v1.1.6 bug
-                // accepted the controller with an EMPTY set, so this
-                // line is the connect-time verdict (and the identity
-                // hash lets a later play tap prove it drives the
-                // SAME controller instance).
                 val cmds = c.availableCommands
                 com.sonora.audio.data.DiagLog.log(
                     "player",
@@ -594,16 +420,9 @@ class PlayerController(
                 c.repeatMode = SonoraLogic.effectivePlayerRepeatMode(
                     _repeatMode.value, _loopContext.value, singleMode,
                 )
-                // v1.1.9 (AUDIT P1-7): the notification's single-item
-                // nav layout is reapplied on EVERY connect, not only
-                // when a queue is (re)built.
                 pushTimelineMode()
                 startCrossfadeLoop()
                 connectedGeneration.value++
-                // v1.1.9 (AUDIT P0-1 fix shape 4): a (re)connect
-                // reconciles the session with the app's state —
-                // a fresh tap wins, then a watchdog recovery, then
-                // a stashed restore, else timeline comparison.
                 when {
                     pendingPlayReq != null -> flushPending()
                     pendingRecovery != null -> {
@@ -632,13 +451,6 @@ class PlayerController(
                 if (t is java.util.concurrent.CancellationException && controllerFuture !== future) {
                     return@addListener
                 }
-                // v1.1.4: a failed handshake must never become a
-                // permanent, silent "nothing plays" state (v1.1.3 kept
-                // the dead future forever, so every later playQueue
-                // stashed a pending play that could never flush, and
-                // the one error message went to a replay-0 flow that
-                // was easily missed). Clear the future, log the real
-                // exception, tell the user, and retry with backoff.
                 controllerFuture = null
                 com.sonora.audio.data.DiagLog.log(
                     "player",
@@ -665,17 +477,6 @@ class PlayerController(
 
     var onConnected: (() -> Unit)? = null
 
-    /**
-     * v1.1.9 (AUDIT P0-1 fix shape 4): after a reconnect with no
-     * fresh tap pending, compare the service timeline with the app
-     * queue. Three honest outcomes:
-     * - the timeline matches (only the controller had died; the
-     *   service player kept the session): adopt its index and let
-     *   the listener resync play state — nothing is re-issued;
-     * - the timeline is empty/different (the service was recreated):
-     *   restore the app queue PAUSED at the saved index/position;
-     * - the app has no queue: nothing to reconcile.
-     */
     private fun reconcileWithPlayer(c: MediaController) {
         val q = _queue.value
         if (q.isEmpty()) return
@@ -709,15 +510,18 @@ class PlayerController(
 
     fun release() {
         released = true
-        // v1.1.9 (AUDIT P2-4): EVERY job stops — the crossfade loop
-        // used to keep polling a null controller every 200 ms for
-        // the life of the process after a release.
         sleepJob?.cancel()
+        sleepJob = null
         watchdogJob?.cancel()
+        watchdogJob = null
         connectTimeoutJob?.cancel()
+        connectTimeoutJob = null
+        stallJob?.cancel()
+        stallJob = null
         crossfadeJob?.cancel()
         crossfadeJob = null
-        // v1.1.18: the burst/settle/error-retry jobs stop too.
+        pollJob?.cancel()
+        pollJob = null
         cancelBurstWork()
         errorRetryJob?.cancel()
         errorRetryJob = null
@@ -728,26 +532,30 @@ class PlayerController(
         controllerFuture = null
         controller = null
         _isPlaying.value = false
-        // The scope itself is deliberately NOT cancelled: release()
-        // is reversible (see connect()), and a cancelled scope would
-        // silently swallow every coroutine of the next owner.
     }
 
     // ---------- queue operations ----------
 
-    private fun mediaItem(track: AudioTrack): MediaItem =
-        MediaItem.Builder()
-            .setUri(Uri.parse(SonoraLogic.playUriFor(cachedUriFor?.invoke(track), track.mediaUri)))
+    private fun mediaItem(track: AudioTrack): MediaItem {
+        val uri = runCatching {
+            Uri.parse(SonoraLogic.playUriFor(cachedUriFor?.invoke(track), track.mediaUri))
+        }.getOrDefault(Uri.EMPTY)
+        val artUri = runCatching {
+            track.artworkUri?.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
+        }.getOrNull()
+        return MediaItem.Builder()
+            .setUri(uri)
             .setMediaId(track.id)
             .setMediaMetadata(
                 MediaMetadata.Builder()
                     .setTitle(track.title)
                     .setArtist(track.artist)
                     .setAlbumTitle(track.album)
-                    .setArtworkUri(track.artworkUri?.let { Uri.parse(it) })
+                    .setArtworkUri(artUri)
                     .build(),
             )
             .build()
+    }
 
     fun playQueue(
         tracks: List<AudioTrack>,
@@ -790,6 +598,10 @@ class PlayerController(
         cancelBurstWork()
         errorRetryJob?.cancel()
         errorRetryJob = null
+        pausedRestorePending = false
+        consecutiveErrors = 0
+        navigatingHistory = false
+        refreshCrossfadeSetting()
         noteCommand()
         noteManualSkip()
         // v1.1.17: the tap is acknowledged NOW — the pending
@@ -835,9 +647,9 @@ class PlayerController(
             }
         }
         singleMode = computeSingleMode()
-        pushTimelineMode()
         _queue.value = tracks
         _currentIndex.value = startIndex.coerceIn(0, tracks.size - 1)
+        pushTimelineMode()
         // v1.1.4: a play tap must never fail silently. Any exception
         // in the player calls is logged with its reason and surfaced
         // to the user; the queue state above stays truthful (the
@@ -872,7 +684,7 @@ class PlayerController(
         prewarmNext(_currentIndex.value)
         armSettleCheck()
         // v1.1.9 (AUDIT P0-1/P0-3): the post-tap watchdog is
-        // ACTIONABLE now. 2.5 s after the tap the pure verdict
+        // ACTIONABLE now. 3.2 s after the tap the pure verdict
         // checks the REAL player (live connection, timeline,
         // playWhenReady, index). RECOVER tears the session down,
         // reconnects and replays this tap exactly once via the
@@ -889,7 +701,7 @@ class PlayerController(
         val tappedIndex = _currentIndex.value
         val transitionsAtArm = transitionCounter
         watchdogJob = scope.launch {
-            delay(2_500)
+            delay(3_200)
             if (released || gen != playGeneration) return@launch
             val live = controller
             val verdict = SonoraLogic.watchdogVerdict(
@@ -917,7 +729,7 @@ class PlayerController(
             if (verdict != SonoraLogic.WatchdogVerdict.RECOVER) return@launch
             com.sonora.audio.data.DiagLog.log(
                 "player",
-                "watchdog: 2.5s after play tap for ${startTrack.id} the player " +
+                "watchdog: 3.2s after play tap for ${startTrack.id} the player " +
                     "did not start (state=${live?.playbackState} items=${live?.mediaItemCount} " +
                     "pwr=${live?.playWhenReady}) — commands never landed",
             )
@@ -980,8 +792,8 @@ class PlayerController(
                 val list = updated ?: q.toMutableList().also { updated = it }
                 list[idx] = fresh
                 changed++
-                if (idx != _currentIndex.value) {
-                    c?.replaceMediaItem(idx, mediaItem(fresh))
+                if (idx != _currentIndex.value && c != null && idx in 0 until c.mediaItemCount) {
+                    c.replaceMediaItem(idx, mediaItem(fresh))
                 }
             }
         }
@@ -1030,7 +842,11 @@ class PlayerController(
             updated[nextIndex] = fresh
             _queue.value = updated
             if (!singleMode && nextIndex != _currentIndex.value) {
-                liveController()?.replaceMediaItem(nextIndex, mediaItem(fresh))
+                liveController()?.let { live ->
+                    if (nextIndex in 0 until live.mediaItemCount) {
+                        live.replaceMediaItem(nextIndex, mediaItem(fresh))
+                    }
+                }
             }
             com.sonora.audio.data.DiagLog.log(
                 "player", "pre-warmed next track's stream URL (${next.id})",
@@ -1074,11 +890,9 @@ class PlayerController(
         burstAbsolute?.let { return it }
         val q = _queue.value
         if (singleMode && _shuffle.value && q.size > 1) {
-            // Single-mode shuffle has no positional order to step
-            // through: a burst collapses to ONE random jump.
-            var r: Int
-            do { r = q.indices.random() } while (r == _currentIndex.value)
-            return r
+            // Single-mode shuffle uses the shuffle bag so every track
+            // plays once per cycle without repeats.
+            return pickShuffleTarget(q.size, _currentIndex.value)
         }
         val landed = SonoraLogic.burstLandingIndex(
             burstBaseIndex, burstSteps, q.size, wrapAll(),
@@ -1257,28 +1071,33 @@ class PlayerController(
     /** Restores a persisted queue paused (process-death recovery). */
     fun restoreQueue(tracks: List<AudioTrack>, index: Int, positionMs: Long) {
         if (tracks.isEmpty()) return
+        val safePos = positionMs.coerceAtLeast(0L)
         // v1.1.9 (AUDIT P1-3): a restore that arrives before the
         // connection is STASHED and run by the connect handler —
         // never silently dropped.
         val c = liveController() ?: run {
-            pendingRestore = Triple(tracks, index, positionMs)
+            pendingRestore = Triple(tracks, index, safePos)
             ensureConnected("restoreQueue")
             return
         }
+        pausedRestorePending = true
+        consecutiveErrors = 0
+        navigatingHistory = false
+        refreshCrossfadeSetting()
         singleMode = computeSingleMode()
-        pushTimelineMode()
         // v1.1.34: a restored queue is a list context — it loops.
         _loopContext.value = true
         _loopStartIndex.value = 0
         _queue.value = tracks
         _currentIndex.value = index.coerceIn(0, tracks.size - 1)
+        pushTimelineMode()
         c.repeatMode = SonoraLogic.effectivePlayerRepeatMode(
             _repeatMode.value, _loopContext.value, singleMode,
         )
         if (singleMode) {
-            c.setMediaItem(mediaItem(tracks[_currentIndex.value]), positionMs)
+            c.setMediaItem(mediaItem(tracks[_currentIndex.value]), safePos)
         } else {
-            c.setMediaItems(tracks.map { mediaItem(it) }, _currentIndex.value, positionMs)
+            c.setMediaItems(tracks.map { mediaItem(it) }, _currentIndex.value, safePos)
         }
         c.setPlaybackSpeed(_speed.value)
         c.prepare()
@@ -1311,6 +1130,7 @@ class PlayerController(
         }
         _currentIndex.value = index
         if (_manualBlockEnd.value in 0..index) _manualBlockEnd.value = -1
+        pushTimelineMode()
         val refresher = trackRefresher
         if (track.sourceType != SourceTypes.SAAVN || refresher == null) {
             c.setMediaItem(mediaItem(track))
@@ -1392,6 +1212,7 @@ class PlayerController(
             _queue.value = q
             _currentIndex.value = 0
             _manualBlockEnd.value = 1
+            pushTimelineMode()
             if (singleMode) {
                 setSingleItemAndPlay(0, autoplay = false)
             } else {
@@ -1410,9 +1231,53 @@ class PlayerController(
         q.add(insertAt, track)
         _queue.value = q
         _manualBlockEnd.value = insertAt + 1
-        if (!singleMode) liveController()?.addMediaItem(insertAt, mediaItem(track))
+        pushTimelineMode()
+        if (!singleMode) {
+            liveController()?.let { c ->
+                c.addMediaItem(insertAt.coerceIn(0, c.mediaItemCount), mediaItem(track))
+            }
+        }
         queueChanged()
         _messages.tryEmit("Added to queue")
+    }
+
+    fun addAllToQueue(tracks: List<AudioTrack>) {
+        if (tracks.isEmpty()) return
+        invalidateVerification()
+        val q = _queue.value.toMutableList()
+        if (q.isEmpty()) {
+            q.addAll(tracks)
+            _queue.value = q
+            _currentIndex.value = 0
+            _manualBlockEnd.value = tracks.size
+            pushTimelineMode()
+            if (singleMode) {
+                setSingleItemAndPlay(0, autoplay = false)
+            } else {
+                liveController()?.let { c ->
+                    c.setMediaItems(tracks.map { mediaItem(it) }, 0, 0L)
+                    c.prepare()
+                }
+            }
+            queueChanged()
+            _messages.tryEmit("Added ${tracks.size} songs to queue")
+            return
+        }
+        val insertAt = SonoraLogic.manualInsertIndex(
+            _currentIndex.value, _manualBlockEnd.value, q.size,
+        )
+        q.addAll(insertAt, tracks)
+        _queue.value = q
+        _manualBlockEnd.value = insertAt + tracks.size
+        pushTimelineMode()
+        if (!singleMode) {
+            liveController()?.let { c ->
+                val safeAt = insertAt.coerceIn(0, c.mediaItemCount)
+                c.addMediaItems(safeAt, tracks.map { mediaItem(it) })
+            }
+        }
+        queueChanged()
+        _messages.tryEmit("Added ${tracks.size} songs to queue")
     }
 
     fun playNext(track: AudioTrack) {
@@ -1426,6 +1291,7 @@ class PlayerController(
             _queue.value = q
             _currentIndex.value = 0
             _manualBlockEnd.value = 1
+            pushTimelineMode()
             if (singleMode) {
                 setSingleItemAndPlay(0, autoplay = false)
             } else {
@@ -1444,7 +1310,12 @@ class PlayerController(
         q.add(insertAt, track)
         _queue.value = q
         _manualBlockEnd.value = insertAt + 1
-        if (!singleMode) liveController()?.addMediaItem(insertAt, mediaItem(track))
+        pushTimelineMode()
+        if (!singleMode) {
+            liveController()?.let { c ->
+                c.addMediaItem(insertAt.coerceIn(0, c.mediaItemCount), mediaItem(track))
+            }
+        }
         queueChanged()
         _messages.tryEmit("Plays next")
     }
@@ -1555,10 +1426,17 @@ class PlayerController(
             _manualBlockEnd.value = (_manualBlockEnd.value - 1).coerceAtLeast(0)
         }
         val c = liveController()
-        if (!singleMode) c?.removeMediaItem(index)
+        if (!singleMode && c != null && index in 0 until c.mediaItemCount) {
+            c.removeMediaItem(index)
+        }
         if (q.isEmpty()) {
             _currentIndex.value = -1
             _manualBlockEnd.value = -1
+            pausedRestorePending = false
+            consecutiveErrors = 0
+            _loopContext.value = false
+            _loopStartIndex.value = 0
+            pushEffectiveRepeat()
             // v1.1.9 (AUDIT P1-2): removing the last item IS an
             // explicit clear — persistence must delete the save.
             queueExplicitlyCleared = true
@@ -1572,11 +1450,15 @@ class PlayerController(
         } else if (index < _currentIndex.value) {
             _currentIndex.value -= 1
         }
+        pushTimelineMode()
         queueChanged()
     }
 
     fun clearQueue() {
         invalidateVerification()
+        pausedRestorePending = false
+        consecutiveErrors = 0
+        navigatingHistory = false
         pendingPlayReq = null
         pendingRecovery = null
         pendingRestore = null
@@ -1586,6 +1468,7 @@ class PlayerController(
         _queue.value = emptyList()
         _currentIndex.value = -1
         _manualBlockEnd.value = -1
+        pushTimelineMode()
         // v1.1.9 (AUDIT P1-2): flag the explicit clear so the
         // persistence layer deletes the saved queue instead of the
         // empty state being skipped (and the old queue resurrecting
@@ -1604,6 +1487,7 @@ class PlayerController(
      * change only took effect on the next playQueue.
      */
     fun applyGaplessCrossfadeChanged() {
+        refreshCrossfadeSetting()
         val newSingle = computeSingleMode()
         if (newSingle == singleMode) {
             pushTimelineMode()
@@ -1642,18 +1526,42 @@ class PlayerController(
     fun togglePlayPause() {
         invalidateVerification()
         noteCommand()
+        pausedRestorePending = false
+        consecutiveErrors = 0
         val c = liveController() ?: run { ensureConnected("togglePlayPause"); return }
-        if (c.isPlaying) {
+        if (c.isPlaying || c.playWhenReady) {
             c.pause()
             if (c.volume != 1f) c.setVolume(1f)
-        } else c.play()
+        } else {
+            when (SonoraLogic.playRecoveryAction(c.playbackState, c.mediaItemCount)) {
+                SonoraLogic.PlayRecovery.PREPARE -> c.prepare()
+                SonoraLogic.PlayRecovery.RESTART_CURRENT ->
+                    c.seekTo(c.currentMediaItemIndex, androidx.media3.common.C.TIME_UNSET)
+                SonoraLogic.PlayRecovery.NONE -> Unit
+            }
+            c.play()
+        }
     }
 
-    fun play() { invalidateVerification(); noteCommand(); liveController()?.play() }
+    fun play() {
+        invalidateVerification()
+        noteCommand()
+        pausedRestorePending = false
+        consecutiveErrors = 0
+        val c = liveController() ?: run { ensureConnected("play"); return }
+        when (SonoraLogic.playRecoveryAction(c.playbackState, c.mediaItemCount)) {
+            SonoraLogic.PlayRecovery.PREPARE -> c.prepare()
+            SonoraLogic.PlayRecovery.RESTART_CURRENT ->
+                c.seekTo(c.currentMediaItemIndex, androidx.media3.common.C.TIME_UNSET)
+            SonoraLogic.PlayRecovery.NONE -> Unit
+        }
+        c.play()
+    }
+
     fun pause() {
         invalidateVerification()
         noteCommand()
-        // v1.1.17: an explicit pause retires any pending start.
+        pausedRestorePending = false
         _pendingTrackId.value = null
         tapMarkId = null
         liveController()?.let {
@@ -1662,20 +1570,12 @@ class PlayerController(
         }
     }
 
-    /**
-     * v1.1.4 (E): jump STRAIGHT to the previous queue item — the
-     * artwork / mini-player SWIPE path. A swipe never just restarts
-     * the current song: the ">3 s in → restart first" rule does not
-     * apply here. At the first item it wraps only under repeat-all;
-     * otherwise it restarts that first item (there is nothing
-     * before it). v1.1.18 (Workstream E): [previous] now follows
-     * this same always-item rule on every surface — this function
-     * remains the swipe's direct, un-coalesced variant.
-     */
     fun forcePreviousItem() {
         noteManualSkip()
         invalidateVerification()
         noteCommand()
+        pausedRestorePending = false
+        consecutiveErrors = 0
         val c = liveController() ?: return
         val wrap = wrapAll()
         if (singleMode) {
@@ -1699,14 +1599,22 @@ class PlayerController(
         }
     }
 
+    private fun pickShuffleTarget(size: Int, current: Int): Int {
+        if (size <= 1) return -1
+        if (current in 0 until size) shufflePlayed += current
+        val pick = SonoraLogic.shuffleBagPick(
+            size, current, shufflePlayed,
+            kotlin.random.Random.nextInt(1_000_000),
+        )
+        if (pick >= 0 && shufflePlayed.size >= size - 1) shufflePlayed.clear()
+        return pick
+    }
+
     fun next() {
         noteManualSkip()
         bumpVerification()
-        // v1.1.18 (Workstream B): Next is a coalesced step intent —
-        // see requestStep. EXCEPT gapless + shuffle, where
-        // ExoPlayer owns the playback order and the legacy per-tap
-        // seek is the only correct command (an app-side landing
-        // index would contradict the player's shuffle order).
+        pausedRestorePending = false
+        consecutiveErrors = 0
         if (!singleMode && _shuffle.value) {
             noteCommand()
             val c = liveController() ?: return
@@ -1714,15 +1622,15 @@ class PlayerController(
                 c.seekToNextMediaItem()
                 c.play()
             } else if (wrapAll() && _queue.value.isNotEmpty()) {
-                c.seekTo(0, 0L)
+                val wrapIdx = if (_loopContext.value) _loopStartIndex.value.coerceIn(_queue.value.indices) else 0
+                c.seekTo(wrapIdx, 0L)
                 c.play()
             }
             return
         }
         if (singleMode && _shuffle.value && _queue.value.size > 1) {
-            var r: Int
-            do { r = _queue.value.indices.random() } while (r == _currentIndex.value)
-            requestAbsolute(r)
+            val r = pickShuffleTarget(_queue.value.size, _currentIndex.value)
+            if (r >= 0) requestAbsolute(r)
             return
         }
         requestStep(+1)
@@ -1731,23 +1639,13 @@ class PlayerController(
     fun previous() {
         noteManualSkip()
         bumpVerification()
-        // v1.1.18 (Workstream E — user order, a deliberate
-        // departure from the Media3/Spotify 3-second convention):
-        // Previous ALWAYS goes to the previous song, from any
-        // position, on the first press. It never restarts the
-        // current song (the only exception is the queue edge:
-        // first item + no repeat-all → restart that first item,
-        // there is nothing before it; repeat-all wraps to the
-        // last). Session surfaces (notification / headset) get the
-        // same rule from the service's ForwardingPlayer, whose
-        // seekToPrevious() delegates to seekToPreviousMediaItem().
+        pausedRestorePending = false
+        consecutiveErrors = 0
         com.sonora.audio.data.DiagLog.log(
             "player",
             "previous pressed: always-item rule (index ${_currentIndex.value})",
         )
         if (_shuffle.value && playHistory.isNotEmpty()) {
-            // v1.1.31: shuffle Previous returns to the song that
-            // actually played before, from the play history stack.
             noteCommand()
             val target = playHistory.removeAt(playHistory.lastIndex)
             if (target in _queue.value.indices && target != _currentIndex.value) {
@@ -1759,9 +1657,6 @@ class PlayerController(
         if (!singleMode && _shuffle.value) {
             noteCommand()
             val c = liveController() ?: return
-            // v1.1.34: Previous at the first song wraps to the
-            // last in a loop context (shuffle history above wins
-            // when it has an entry).
             if (_currentIndex.value <= 0 && wrapAll() && _queue.value.size > 1) {
                 c.seekTo(_queue.value.size - 1, 0L)
             } else {
@@ -1775,28 +1670,15 @@ class PlayerController(
 
     private fun advanceSingle(wrap: Boolean) {
         invalidateVerification()
-        val c = liveController() ?: return
+        liveController() ?: return
         val q = _queue.value
         if (q.isEmpty()) return
-        // v1.1.5: the next-index decision is the pure, unit-tested
-        // SonoraLogic.singleModeNextIndex (the shuffle pick is drawn
-        // here; the pure function owns the ordering/wrap rules).
-        // v1.1.31: shuffle bag — no song repeats until every
-        // queue song has played once in this cycle.
         val pick = if (_shuffle.value && q.size > 1) {
-            shufflePlayed += _currentIndex.value
-            val p = SonoraLogic.shuffleBagPick(
-                q.size, _currentIndex.value, shufflePlayed,
-                kotlin.random.Random.nextInt(1_000_000),
-            )
-            if (p >= 0 && shufflePlayed.size >= q.size - 1) shufflePlayed.clear()
-            p
+            pickShuffleTarget(q.size, _currentIndex.value)
         } else -1
         var nextIndex = SonoraLogic.singleModeNextIndex(
             _currentIndex.value, q.size, _shuffle.value, wrap, pick,
         )
-        // v1.1.34: sequential loop wrap lands on the loop-start
-        // song (Search: first trending), not index 0.
         if (!_shuffle.value && _loopContext.value &&
             _currentIndex.value >= q.size - 1 && q.size > 1
         ) {
@@ -1814,8 +1696,6 @@ class PlayerController(
 
     fun seekTo(positionMs: Long) {
         noteCommand()
-        // v1.1.35: seek cancels fade-in, restores full volume;
-        // seeking near the end re-engages fade-out by remaining.
         fadeInArmed = false
         controller?.let { if (it.volume != 1f) it.setVolume(1f) }
         controller?.seekTo(positionMs)
@@ -1828,6 +1708,7 @@ class PlayerController(
     fun setShuffle(on: Boolean) {
         _shuffle.value = on
         if (!singleMode) controller?.shuffleModeEnabled = on
+        pushTimelineMode()
     }
 
     fun cycleRepeat() {
@@ -1838,6 +1719,7 @@ class PlayerController(
         }
         _repeatMode.value = nextMode
         pushEffectiveRepeat()
+        pushTimelineMode()
     }
 
     fun setSpeed(speed: Float) {
@@ -1848,14 +1730,14 @@ class PlayerController(
     // ---------- crossfade (Phase 6) ----------
 
     private var wasFadingOut = false
-
-    // v1.1.34: manual skip stamp — crossfade never fades a manual
-    // Next/Previous/tap start; volume restores immediately.
     @Volatile private var lastManualSkipAtMs = 0L
-
-    // v1.1.35: fade-in armed ONLY by a natural transition.
     @Volatile private var fadeInArmed = false
     @Volatile private var fadeStateLogged = ""
+    @Volatile private var cachedCrossfadeSec = settings.crossfadeSec
+
+    fun refreshCrossfadeSetting() {
+        cachedCrossfadeSec = settings.crossfadeSec
+    }
 
     private fun noteManualSkip() {
         lastManualSkipAtMs = android.os.SystemClock.uptimeMillis()
@@ -1866,7 +1748,7 @@ class PlayerController(
 
     /** Natural song-end advance: next song fades in from near-zero. */
     private fun armFadeIn() {
-        if (settings.crossfadeSec > 0 &&
+        if (cachedCrossfadeSec > 0 &&
             _repeatMode.value != Player.REPEAT_MODE_ONE
         ) {
             fadeInArmed = true
@@ -1874,32 +1756,16 @@ class PlayerController(
         }
     }
 
-    /**
-     * Single-player crossfade: with one ExoPlayer instance two tracks
-     * cannot overlap, so the transition is a volume fade-out over the
-     * last N seconds of the outgoing track and a fade-in over the first
-     * N seconds of the incoming one. Runs only while crossfade > 0.
-     */
     private fun startCrossfadeLoop() {
-        // v1.1.9 (AUDIT P2-4): the loop is a stored job — started
-        // once, cancelled by release().
-        // v1.1.34: smooth volume crossfade (fade out at song end,
-        // fade in at next song start), ON by default at 4 s.
-        // True overlap would need a second player inside the
-        // session and risks notification/earbud/queue stability,
-        // so volume crossfade is the shipped type. Natural
-        // transitions only (incl. loop wrap); manual skips play
-        // immediately at full volume; repeat-one never fades.
-        // Player volume only — DSP/EQ/ReplayGain gains untouched,
-        // volume restored to 1 outside the fade windows.
         if (crossfadeJob?.isActive == true) return
         crossfadeJob = scope.launch {
             while (true) {
                 delay(100)
                 val c = controller ?: continue
-                val fadeMs = settings.crossfadeSec * 1000L
+                val sec = cachedCrossfadeSec
+                val fadeMs = sec * 1000L
                 val active = SonoraLogic.crossfadeActive(
-                    settings.crossfadeSec, _repeatMode.value,
+                    sec, _repeatMode.value,
                     _queue.value.size, _currentIndex.value,
                     _loopContext.value, _shuffle.value,
                 )
@@ -1909,14 +1775,17 @@ class PlayerController(
                     continue
                 }
                 if (!c.isPlaying) {
-                    // Paused mid-fade: sane volume; resume recomputes
-                    // from position (fade-in continues if armed).
                     if (c.volume != 1f && !fadeInArmed) c.setVolume(1f)
                     continue
                 }
                 val dur = if (c.duration > 0L) c.duration
                     else currentTrack?.durationMs ?: 0L
-                if (dur <= 0L) continue
+                if (dur <= 0L) {
+                    if (c.volume != 1f) c.setVolume(1f)
+                    fadeInArmed = false
+                    wasFadingOut = false
+                    continue
+                }
                 val pos = c.currentPosition
                 val manualSkip = pos < fadeMs &&
                     android.os.SystemClock.uptimeMillis() - lastManualSkipAtMs <
@@ -1940,10 +1809,10 @@ class PlayerController(
                 }
                 if (state != fadeStateLogged) {
                     if (state == "out") com.sonora.audio.data.DiagLog.log(
-                        "player", "crossfade out start (${settings.crossfadeSec}s)",
+                        "player", "crossfade out start (${sec}s)",
                     )
                     if (state == "in") com.sonora.audio.data.DiagLog.log(
-                        "player", "crossfade in start (${settings.crossfadeSec}s)",
+                        "player", "crossfade in start (${sec}s)",
                     )
                     if (state == "" && fadeStateLogged.isNotEmpty()) com.sonora.audio.data.DiagLog.log(
                         "player", "crossfade done, volume restored",
@@ -1994,11 +1863,13 @@ class PlayerController(
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _isPlaying.value = isPlaying
+            if (isPlaying) {
+                pausedRestorePending = false
+                consecutiveErrors = 0
+            }
         }
 
         override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
-            // The selected AUDIO format of the playing item: real
-            // sample rate / channels / bitrate for the quality readout.
             var found = LiveFormat()
             for (group in tracks.groups) {
                 if (group.type != androidx.media3.common.C.TRACK_TYPE_AUDIO) continue
@@ -2018,22 +1889,16 @@ class PlayerController(
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             val c = controller ?: return
-            // v1.1.18: transitions are counted for the watchdog's
-            // stand-down gate (a player that already moved on since
-            // the tap is busy, not dead).
             transitionCounter++
             stallJob?.cancel()
-            // v1.1.9: a landed transition earns the NEW track its
-            // own one-time error-refresh budget (AUDIT P1-1).
             errorRefreshAttempted.clear()
             errorRefreshCounts.clear()
             val previousIndex = _currentIndex.value
             if (!singleMode) {
-                _currentIndex.value = c.currentMediaItemIndex
+                _currentIndex.value = c.currentMediaItemIndex.coerceIn(
+                    -1, (_queue.value.size - 1).coerceAtLeast(-1),
+                )
             }
-            // v1.1.31: remember what actually played (shuffle
-            // Previous) and retire the manual block once playback
-            // moves past it.
             val wasHistoryNav = if (!singleMode) {
                 val flag = navigatingHistory
                 navigatingHistory = false
@@ -2050,10 +1915,9 @@ class PlayerController(
             if (_manualBlockEnd.value in 0.._currentIndex.value) {
                 _manualBlockEnd.value = -1
             }
+            pushTimelineMode()
             val track = currentTrack ?: return
             onTrackStarted?.invoke(track)
-            // v1.1.17: keep the NEXT item's link warm from here too,
-            // so an auto-advance never starts on a stale URL.
             prewarmNext(_currentIndex.value)
             if (_sleepAtTrackEnd.value && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
                 _sleepAtTrackEnd.value = false
@@ -2063,9 +1927,6 @@ class PlayerController(
         }
 
         override fun onPlaybackStateChanged(state: Int) {
-            // v1.1.5 instrumentation: the state trail (with position)
-            // is what proves on a phone whether prepare/play actually
-            // reached the player and whether the position advances.
             val stateName = when (state) {
                 Player.STATE_IDLE -> "IDLE"
                 Player.STATE_BUFFERING -> "BUFFERING"
@@ -2073,28 +1934,27 @@ class PlayerController(
                 Player.STATE_ENDED -> "ENDED"
                 else -> "STATE_$state"
             }
-            val pos = runCatching { controller?.currentPosition ?: -1L }.getOrDefault(-1L)
+            val c = controller
+            val pos = runCatching { c?.currentPosition ?: -1L }.getOrDefault(-1L)
             com.sonora.audio.data.DiagLog.log(
                 "player",
-                "state=$stateName pos=${pos}ms idx=${_currentIndex.value} " +
-                    "track=${currentTrack?.id}",
+                "state=$stateName pos=${pos}ms idx=${_currentIndex.value} track=${currentTrack?.id}",
             )
-            // v1.1.31: buffering stall watchdog. The same track
-            // stuck in BUFFERING for 12 s with playWhenReady and
-            // no position advance gets one forced stream refresh,
-            // else playback skips to the next song instead of
-            // hanging on a loading spinner forever.
-            if (state == Player.STATE_BUFFERING) {
+            if (state == Player.STATE_READY && c?.playWhenReady == true) {
+                consecutiveErrors = 0
+                pausedRestorePending = false
+            }
+            if (state == Player.STATE_BUFFERING && c?.playWhenReady == true) {
                 val stallTrackId = currentTrack?.id
                 val stallStartPos = pos
                 val stallStartMs = android.os.SystemClock.uptimeMillis()
                 stallJob?.cancel()
                 stallJob = scope.launch {
                     delay(12_500L)
-                    val c = liveController() ?: return@launch
-                    val nowPos = runCatching { c.currentPosition }.getOrDefault(-1L)
+                    val live = liveController() ?: return@launch
+                    val nowPos = runCatching { live.currentPosition }.getOrDefault(-1L)
                     val bufferingMs = android.os.SystemClock.uptimeMillis() - stallStartMs
-                    if (c.playbackState == Player.STATE_BUFFERING && c.playWhenReady &&
+                    if (live.playbackState == Player.STATE_BUFFERING && live.playWhenReady &&
                         currentTrack?.id == stallTrackId &&
                         SonoraLogic.isBufferingStall(bufferingMs, nowPos - stallStartPos)
                     ) {
@@ -2119,12 +1979,12 @@ class PlayerController(
                                 _queue.value = updated
                             }
                             if (singleMode) {
-                                c.setMediaItem(mediaItem(fresh))
-                            } else if (idx in 0 until c.mediaItemCount) {
-                                c.replaceMediaItem(idx, mediaItem(fresh))
+                                live.setMediaItem(mediaItem(fresh))
+                            } else if (idx in 0 until live.mediaItemCount) {
+                                live.replaceMediaItem(idx, mediaItem(fresh))
                             }
-                            c.prepare()
-                            c.play()
+                            live.prepare()
+                            live.play()
                             _messages.tryEmit("Link refreshed — retrying")
                         } else {
                             _messages.tryEmit("Song loading stuck — skipped")
@@ -2136,12 +1996,8 @@ class PlayerController(
                 stallJob?.cancel()
             }
             if (state == Player.STATE_ENDED) {
-                // v1.1.31: true queue end fires the autoplay hook
-                // once per queue position (similar songs append).
                 val atTrueEnd = _repeatMode.value != Player.REPEAT_MODE_ONE &&
                     _currentIndex.value >= _queue.value.size - 1
-                // v1.1.34: a loop context never fires autoplay —
-                // the queue wraps inside itself.
                 if (atTrueEnd && !_loopContext.value && settings.autoplaySimilar &&
                     queueEndedFiredFor != _currentIndex.value
                 ) {
@@ -2154,16 +2010,6 @@ class PlayerController(
                 } else if (singleMode && _repeatMode.value != Player.REPEAT_MODE_ONE) {
                     advanceSingle(wrap = wrapAll())
                 } else if (!singleMode) {
-                    // v1.1.26: ENDED while the app queue still has
-                    // a next song means the timeline desynced
-                    // from the queue (e.g. a search queue
-                    // extension that never landed) — continue
-                    // into the next queue song instead of
-                    // stopping. At the true last song this is a
-                    // no-op.
-                    // v1.1.34: loop queue ended at the last song
-                    // (effective repeat should have wrapped it;
-                    // this is the safety net) -> loop-start song.
                     val recovery = if (_loopContext.value &&
                         _repeatMode.value != Player.REPEAT_MODE_ONE &&
                         _currentIndex.value >= _queue.value.size - 1 &&
@@ -2180,15 +2026,12 @@ class PlayerController(
                             "player",
                             "ended with next available: recovering to queue index $recovery",
                         )
-                        val c = controller
-                        if (c != null) {
-                            if (recovery < c.mediaItemCount) {
-                                c.seekTo(recovery, 0L)
-                                c.play()
+                        val live = controller
+                        if (live != null) {
+                            if (recovery < live.mediaItemCount) {
+                                live.seekTo(recovery, 0L)
+                                live.play()
                             } else {
-                                // Timeline shorter than the queue:
-                                // rebuild it from the queue at the
-                                // recovery index.
                                 playQueue(
                                     _queue.value, recovery,
                                     _loopContext.value, _loopStartIndex.value,
@@ -2202,30 +2045,24 @@ class PlayerController(
         }
 
         override fun onPlayerError(error: PlaybackException) {
-            // Missing file / dead stream: skip instead of stalling.
-            // v1.1.4: never silent — the reason lands in DiagLog with
-            // the failing track, and the user sees the skip message.
             com.sonora.audio.data.DiagLog.log(
                 "player",
                 "Player error on ${currentTrack?.id}: ${error.errorCodeName} — ${error.message}",
             )
-            // v1.1.9 (AUDIT P1-1): a Saavn stream URL signed hours
-            // ago is the commonest error cause — before skipping,
-            // give the failing track ONE refresh-and-retry with a
-            // freshly resolved URL, in place, at the same index.
-            // v1.1.17: the retry uses the FORCED refresher — a link
-            // that just failed is re-resolved even when its fetch
-            // stamp is young; the freshness window never suppresses
-            // this heal. The pending indicator for the failed track
-            // also clears here (its start is over, one way or the
-            // other).
             val track = currentTrack
             if (track != null && _pendingTrackId.value == track.id) {
                 _pendingTrackId.value = null
             }
             if (track != null && tapMarkId == track.id) tapMarkId = null
+            if (pausedRestorePending) {
+                pausedRestorePending = false
+                com.sonora.audio.data.DiagLog.log(
+                    "player", "suppressed auto-skip/play on paused queue restore error",
+                )
+                return
+            }
+            consecutiveErrors++
             val refresher = trackForceRefresher ?: trackRefresher
-            // v1.1.31: two refresh retries before skipping (was one).
             val attempts = if (track != null) errorRefreshCounts[track.id] ?: 0 else 0
             if (track != null && track.sourceType == SourceTypes.SAAVN &&
                 refresher != null && attempts < 2
@@ -2233,15 +2070,6 @@ class PlayerController(
                 errorRefreshCounts[track.id] = attempts + 1
                 errorRefreshAttempted.add(track.id)
                 val idx = _currentIndex.value
-                // v1.1.18 (Workstream B): this retry is a JOB with a
-                // generation guard, not a fire-and-forget launch.
-                // The forced refresh can take seconds; if the user
-                // taps anything meanwhile (generation bump), the
-                // retry must STAND DOWN COMPLETELY — the old code
-                // fell through to skipAfterError() and issued a
-                // ghost skip seconds after the error, fighting the
-                // user's current intent (a prime suspect in the
-                // rapid-tap "stuck / keeps pausing" report).
                 val gen = playGeneration
                 errorRetryJob?.cancel()
                 errorRetryJob = scope.launch {
@@ -2249,8 +2077,7 @@ class PlayerController(
                     if (gen != playGeneration || currentTrack?.id != track.id) {
                         com.sonora.audio.data.DiagLog.log(
                             "player",
-                            "error retry for ${track.id} superseded by a newer " +
-                                "command — standing down (no ghost commands)",
+                            "error retry for ${track.id} superseded by a newer command — standing down",
                         )
                         return@launch
                     }
@@ -2262,14 +2089,15 @@ class PlayerController(
                         updated[idx] = fresh
                         _queue.value = updated
                         com.sonora.audio.data.DiagLog.log(
-                            "player",
-                            "error-time URL refresh for ${track.id} — retrying in place",
+                            "player", "error-time URL refresh for ${track.id} — retrying in place",
                         )
                         _messages.tryEmit("Link refreshed — retrying")
                         if (singleMode) {
                             c.setMediaItem(mediaItem(fresh))
-                        } else {
+                        } else if (idx in 0 until c.mediaItemCount) {
                             c.replaceMediaItem(idx, mediaItem(fresh))
+                        } else {
+                            c.setMediaItem(mediaItem(fresh))
                         }
                         c.prepare()
                         c.play()
@@ -2283,35 +2111,48 @@ class PlayerController(
             skipAfterError()
         }
 
-        /** The pre-v1.1.9 error path: skip to the next item. */
         private fun skipAfterError() {
             val c = controller ?: return
-            if (_queue.value.size <= 1) {
+            val q = _queue.value
+            val errorCap = minOf(q.size, 5).coerceAtLeast(1)
+            if (q.size <= 1 || consecutiveErrors >= errorCap) {
+                consecutiveErrors = 0
                 c.stop()
+                if (q.size > 1) _messages.tryEmit("Playback stopped — multiple tracks unavailable")
                 return
             }
-            if (singleMode) {
-                // v1.1.34: error skip wraps inside a loop context.
-                advanceSingle(wrap = wrapAll())
-            } else if (c.hasNextMediaItem()) {
-                c.seekToNextMediaItem()
-                c.prepare()
-                c.play()
+            when {
+                singleMode -> advanceSingle(wrap = wrapAll())
+                c.hasNextMediaItem() -> {
+                    c.seekToNextMediaItem()
+                    c.prepare()
+                    c.play()
+                }
+                wrapAll() -> {
+                    val target = if (_loopContext.value) _loopStartIndex.value.coerceIn(q.indices) else 0
+                    c.seekTo(target, 0L)
+                    c.prepare()
+                    c.play()
+                }
+                else -> {
+                    consecutiveErrors = 0
+                    c.stop()
+                }
             }
         }
 
         override fun onShuffleModeEnabledChanged(enabled: Boolean) {
             _shuffle.value = enabled
+            pushTimelineMode()
         }
 
         override fun onRepeatModeChanged(mode: Int) {
-            // v1.1.34: the effective repeat pushed for a loop
-            // context must not overwrite the user's repeat state.
             if (mode == SonoraLogic.effectivePlayerRepeatMode(
                     _repeatMode.value, _loopContext.value, singleMode,
                 )
             ) return
             _repeatMode.value = mode
+            pushTimelineMode()
         }
     }
 

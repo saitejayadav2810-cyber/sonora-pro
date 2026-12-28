@@ -22,11 +22,16 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run unit tests & build debug APK
+      - name: Ensure Android 37.1 SDK platform
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.1" "build-tools;36.0.0"
+
+      - name: Run tests, lint & build debug APK
         env:
           JAMENDO_CLIENT_ID: ${{ secrets.JAMENDO_CLIENT_ID }}
           AUDIUS_APP_NAME: ${{ secrets.AUDIUS_APP_NAME }}
-        run: ./gradlew testDebugUnitTest assembleDebug -Pandroid.suppressUnsupportedCompileSdk=36
+        run: ./gradlew testDebugUnitTest lintDebug assembleDebug
 
       - name: Upload app-debug APK
         uses: actions/upload-artifact@v4

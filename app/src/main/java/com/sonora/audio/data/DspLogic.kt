@@ -249,6 +249,69 @@ object DspLogic {
         return pre + if (mode == "off") 0.0 else rgDb
     }
 
+    /**
+     * Combined worst-case positive boost across all active gain-adding layers:
+     * 10-band EQ, Adaptive Hearing (L/R), and SoundAlive Tone (tilt + vocal bell).
+     */
+    fun combinedPeakGainDb(
+        eqGainsDb: FloatArray,
+        eqActive: Boolean,
+        hearLeftDb: FloatArray,
+        hearRightDb: FloatArray,
+        hearingActive: Boolean,
+        toneTiltDb: Float,
+        toneBellDb: Float,
+        toneActive: Boolean,
+    ): Double {
+        var peak = 0.0
+        if (eqActive) {
+            peak += (eqGainsDb.maxOrNull()?.toDouble() ?: 0.0).coerceAtLeast(0.0)
+        }
+        if (hearingActive) {
+            val hl = hearLeftDb.maxOrNull()?.toDouble() ?: 0.0
+            val hr = hearRightDb.maxOrNull()?.toDouble() ?: 0.0
+            peak += maxOf(hl, hr).coerceAtLeast(0.0)
+        }
+        if (toneActive) {
+            peak += kotlin.math.abs(toneTiltDb).toDouble() + toneBellDb.toDouble().coerceAtLeast(0.0)
+        }
+        return peak
+    }
+
+    /**
+     * Full multi-layer total gain staging in dB: applies EQ manual preamp (when EQ is on),
+     * full multi-layer auto-preamp headroom across EQ + Hearing + Tone, and ReplayGain.
+     */
+    fun combinedTotalGainDb(
+        preampDb: Float,
+        autoPreamp: Boolean,
+        eqGainsDb: FloatArray,
+        eqActive: Boolean,
+        hearLeftDb: FloatArray,
+        hearRightDb: FloatArray,
+        hearingActive: Boolean,
+        toneTiltDb: Float,
+        toneBellDb: Float,
+        toneActive: Boolean,
+        mode: String,
+        info: ReplayGainInfo?,
+        rgPreampDb: Float,
+    ): Double {
+        val manual = if (eqActive) preampDb.toDouble() else 0.0
+        val autoHeadroom = if (autoPreamp) {
+            -combinedPeakGainDb(
+                eqGainsDb, eqActive,
+                hearLeftDb, hearRightDb, hearingActive,
+                toneTiltDb, toneBellDb, toneActive,
+            )
+        } else {
+            0.0
+        }
+        val rgLinear = replayGainLinear(mode, info, rgPreampDb)
+        val rgDb = if (mode == "off") 0.0 else 20.0 * log10(rgLinear.coerceAtLeast(1e-9))
+        return manual + autoHeadroom + rgDb
+    }
+
     // ---------- v1.1.19: route-aware overall effects gate ----------
 
     /**
@@ -697,6 +760,178 @@ object DspLogic {
         return data
     }
 
+    /**
+     * IEC 60318-4 / ISO-226 inspired headphone equal-loudness offsets (dB relative
+     * to 1 kHz) at [HEARING_TEST_FREQS] (125..8000 Hz) so normal-hearing ears do
+     * not receive artificial bass/treble lifts from uncompensated digital sine waves.
+     */
+    val HEARING_ISO_OFFSETS_DB = floatArrayOf(10.5f, 5.5f, 2.0f, 0.0f, -1.5f, -2.5f, 4.5f)
+    const val HEARING_COARSE_STEP_DB = 5.0f
+    const val HEARING_FINE_STEP_DB = 2.5f
+    const val HEARING_MIN_HL_DB = -50.0f
+    const val HEARING_MAX_HL_DB = 0.0f
+
+    fun hearingIsoOffsetDb(freqHz: Int): Float {
+        val exactIdx = HEARING_TEST_FREQS.indexOf(freqHz)
+        if (exactIdx >= 0) return HEARING_ISO_OFFSETS_DB[exactIdx]
+        val f = freqHz.toDouble()
+        if (f <= HEARING_TEST_FREQS.first()) return HEARING_ISO_OFFSETS_DB.first()
+        if (f >= HEARING_TEST_FREQS.last()) return HEARING_ISO_OFFSETS_DB.last()
+        var i = 0
+        while (i < HEARING_TEST_FREQS.size - 1 && HEARING_TEST_FREQS[i + 1] < f) i++
+        val f0 = HEARING_TEST_FREQS[i].toDouble()
+        val f1 = HEARING_TEST_FREQS[i + 1].toDouble()
+        val t = (log10(f / f0) / log10(f1 / f0)).toFloat()
+        return HEARING_ISO_OFFSETS_DB[i] + t * (HEARING_ISO_OFFSETS_DB[i + 1] - HEARING_ISO_OFFSETS_DB[i])
+    }
+
+    /**
+     * Calibrated digital tone level (dB relative to [HEARING_TONE_MAX_PEAK]) for a target
+     * hearing-level step [hlDb], capped at [-55, 0] dB so headphone output stays safe.
+     */
+    fun hearingIsoCalibratedLevelDb(freqHz: Int, hlDb: Float): Float =
+        (hlDb + hearingIsoOffsetDb(freqHz)).coerceIn(-55f, 0f)
+
+    /** Scales a 10-band hearing profile cleanly by comfort [strengthPct] (0..100%). */
+    fun scaleHearingBands(bands: FloatArray, strengthPct: Int): FloatArray {
+        val scale = strengthPct.coerceIn(0, 100) / 100f
+        return FloatArray(bands.size) { i ->
+            (bands[i] * scale).coerceIn(0f, HEARING_MAX_LIFT_DB)
+        }
+    }
+
+    /** Full per-band hearing gains scaled by [strengthPct] (0..100%). */
+    fun hearingProfileBandGains(
+        liftsAtTestFreqs: FloatArray,
+        clearSoftMode: String,
+        strengthPct: Int,
+    ): FloatArray = scaleHearingBands(
+        hearingProfileBandGains(liftsAtTestFreqs, clearSoftMode),
+        strengthPct,
+    )
+
+    /**
+     * Modified Hughson-Westlake bracketing state for one (ear, freq) measurement:
+     * coarse +5 dB search until first heard response, then -2.5 dB fine probe with
+     * clinical confirmation to catch false-positive taps.
+     */
+    data class HearingStepState(
+        val hlDb: Float = HEARING_MIN_HL_DB,
+        val coarseFound: Boolean = false,
+        val awaitingConfirm: Boolean = false,
+    )
+
+    /**
+     * Advances Modified Hughson-Westlake bracketing by one user response.
+     * Returns `(nextState, resolvedThresholdDb)` where non-null `resolvedThresholdDb`
+     * signals this frequency is finished with 2.5 dB accuracy.
+     */
+    fun hearingNextStep(state: HearingStepState, heard: Boolean): Pair<HearingStepState, Float?> {
+        val cur = state.hlDb.coerceIn(HEARING_MIN_HL_DB, HEARING_MAX_HL_DB)
+        if (!state.coarseFound) {
+            return if (!heard) {
+                if (cur >= HEARING_MAX_HL_DB) {
+                    state to HEARING_MAX_HL_DB
+                } else {
+                    HearingStepState(
+                        hlDb = minOf(HEARING_MAX_HL_DB, cur + HEARING_COARSE_STEP_DB),
+                        coarseFound = false,
+                        awaitingConfirm = false,
+                    ) to null
+                }
+            } else {
+                if (cur <= HEARING_MIN_HL_DB) {
+                    HearingStepState(HEARING_MIN_HL_DB, coarseFound = true, awaitingConfirm = true) to null
+                } else {
+                    HearingStepState(
+                        hlDb = (cur - HEARING_FINE_STEP_DB).coerceAtLeast(HEARING_MIN_HL_DB),
+                        coarseFound = true,
+                        awaitingConfirm = false,
+                    ) to null
+                }
+            }
+        }
+        if (!state.awaitingConfirm) {
+            // Probing 2.5 dB softer than initial coarse detection.
+            return if (heard) {
+                state to cur
+            } else {
+                HearingStepState(
+                    hlDb = minOf(HEARING_MAX_HL_DB, cur + HEARING_FINE_STEP_DB),
+                    coarseFound = true,
+                    awaitingConfirm = true,
+                ) to null
+            }
+        }
+        // Final confirmation check to guard against accidental false-positive taps.
+        return if (heard) {
+            state to cur
+        } else {
+            val resumeAt = minOf(HEARING_MAX_HL_DB, cur + HEARING_COARSE_STEP_DB)
+            if (cur >= HEARING_MAX_HL_DB) {
+                state to HEARING_MAX_HL_DB
+            } else {
+                HearingStepState(
+                    hlDb = resumeAt,
+                    coarseFound = false,
+                    awaitingConfirm = false,
+                ) to null
+            }
+        }
+    }
+
+    /**
+     * Samsung-style pulsed calibrated audiometric stimulus: [pulses] short 220 ms bursts
+     * separated by 120 ms silence pauses, ISO-226 equal-loudness calibrated at [hlDb],
+     * routed strictly to a single ear channel ([ear] 0 = left, 1 = right), peak capped.
+     */
+    fun hearingCalibratedPulseWavBytes(
+        freqHz: Int,
+        ear: Int,
+        hlDb: Float,
+        pulses: Int = 3,
+        sampleRate: Int = 44100,
+    ): ByteArray {
+        val calibratedDb = hearingIsoCalibratedLevelDb(freqHz, hlDb)
+        val count = pulses.coerceIn(1, 5)
+        val pulseFrames = (sampleRate * 0.22).toInt().coerceAtLeast(1)
+        val gapFrames = (sampleRate * 0.12).toInt()
+        val fadeFrames = (sampleRate * 0.025).toInt().coerceIn(1, pulseFrames / 2)
+        val totalFrames = count * pulseFrames + (count - 1) * gapFrames
+        val data = ByteArray(44 + totalFrames * 4)
+        fun putStr(off: Int, s: String) { s.toByteArray(Charsets.US_ASCII).copyInto(data, off) }
+        fun putInt(off: Int, v: Int) { for (i in 0..3) data[off + i] = (v shr (8 * i)).toByte() }
+        fun putShort(off: Int, v: Int) {
+            data[off] = v.toByte()
+            data[off + 1] = (v shr 8).toByte()
+        }
+        putStr(0, "RIFF"); putInt(4, 36 + totalFrames * 4); putStr(8, "WAVE")
+        putStr(12, "fmt "); putInt(16, 16); putShort(20, 1); putShort(22, 2)
+        putInt(24, sampleRate); putInt(28, sampleRate * 4); putShort(32, 4); putShort(34, 16)
+        putStr(36, "data"); putInt(40, totalFrames * 4)
+        val peak = HEARING_TONE_MAX_PEAK * 10.0.pow(calibratedDb / 20.0)
+        val stride = pulseFrames + gapFrames
+        for (i in 0 until totalFrames) {
+            val local = i % stride
+            if (local >= pulseFrames) continue
+            val env = when {
+                local < fadeFrames -> 0.5 - 0.5 * cos(Math.PI * local / fadeFrames)
+                local >= pulseFrames - fadeFrames ->
+                    0.5 - 0.5 * cos(Math.PI * (pulseFrames - 1 - local) / fadeFrames)
+                else -> 1.0
+            }
+            val s = (sin(2 * Math.PI * freqHz * local / sampleRate) * peak * env * 32767.0)
+                .roundToInt().coerceIn(-32768, 32767)
+            val off = 44 + i * 4
+            if (ear == 0) {
+                putShort(off, s); putShort(off + 2, 0)
+            } else {
+                putShort(off, 0); putShort(off + 2, s)
+            }
+        }
+        return data
+    }
+
     // ---------- built-in presets ----------
 
     val BUILT_IN_PRESETS: List<EqPreset> = listOf(
@@ -938,7 +1173,7 @@ object TagParser {
             else ((bytes[p + 4].toInt() and 0xFF) shl 24) or ((bytes[p + 5].toInt() and 0xFF) shl 16) or
                 ((bytes[p + 6].toInt() and 0xFF) shl 8) or (bytes[p + 7].toInt() and 0xFF)
             val dataStart = p + 10
-            if (frameSize <= 0 || dataStart + frameSize > bytes.size) break
+            if (frameSize <= 0 || dataStart > bytes.size || frameSize > bytes.size - dataStart) break
             if (frameId == "TXXX") {
                 parseTxxx(bytes.copyOfRange(dataStart, dataStart + frameSize))?.let { (k, v) ->
                     comments[k.uppercase()] = v

@@ -160,31 +160,31 @@ fun CreatePlaylistDialog(
     onCreated: (Long, String) -> Unit,
 ) {
     androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .clip(androidx.compose.foundation.shape.RoundedCornerShape(24.dp))
-                .background(So.Surface)
-                .padding(20.dp),
+        GlassSurface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp),
+            strong = true,
         ) {
-            Text(
-                "New playlist", color = So.Text,
-                style = androidx.compose.material3.MaterialTheme.typography.titleLarge,
-                fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
-            )
-            Spacer(Modifier.height(16.dp))
-            CreatePlaylistRow(
-                onCreate = { name ->
-                    val id = ui.store.createPlaylist(name)
-                    ui.onChanged()
-                    onCreated(id, name)
-                },
-            )
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
-            ) {
-                TextButton(onClick = onDismiss) { Text("Cancel", color = So.Muted) }
+            Column(Modifier.fillMaxWidth().padding(20.dp)) {
+                Text(
+                    "New playlist", color = So.Text,
+                    style = androidx.compose.material3.MaterialTheme.typography.titleLarge,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                )
+                Spacer(Modifier.height(16.dp))
+                CreatePlaylistRow(
+                    onCreate = { name ->
+                        val id = ui.store.createPlaylist(name)
+                        ui.onChanged()
+                        onCreated(id, name)
+                    },
+                )
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = onDismiss) { Text("Cancel", color = So.Muted) }
+                }
             }
         }
     }
@@ -195,7 +195,7 @@ fun CreatePlaylistDialog(
 private fun SheetContainer(onDismiss: () -> Unit, content: @Composable () -> Unit) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = So.Surface,
+        containerColor = So.Surface.copy(alpha = 0.96f),
         contentColor = So.Text,
     ) {
         Column(Modifier.padding(bottom = 24.dp)) { content() }
@@ -204,8 +204,14 @@ private fun SheetContainer(onDismiss: () -> Unit, content: @Composable () -> Uni
 
 @Composable
 private fun SheetItem(label: String, icon: @Composable () -> Unit, onClick: () -> Unit) {
+    val haptic = rememberProHaptic()
     Row(
-        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 12.dp),
+        Modifier.fillMaxWidth()
+            .clickable {
+                haptic(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                onClick()
+            }
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
@@ -368,66 +374,53 @@ fun RenamePlaylistDialog(
     var name by rememberSaveable(playlistId) { mutableStateOf(currentName) }
     var submitted by remember { mutableStateOf(false) }
     androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .clip(androidx.compose.foundation.shape.RoundedCornerShape(24.dp))
-                .background(So.Surface)
-                .padding(20.dp),
+        GlassSurface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp),
+            strong = true,
         ) {
-            Text(
-                "Rename playlist", color = So.Text,
-                style = androidx.compose.material3.MaterialTheme.typography.titleLarge,
-                fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
-            )
-            Spacer(Modifier.height(16.dp))
-            PlaylistNameField(
-                value = name,
-                onValueChange = { name = it },
-                placeholder = "Playlist name",
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Spacer(Modifier.height(16.dp))
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TextButton(onClick = onDismiss) { Text("Cancel", color = So.Muted) }
-                Spacer(Modifier.padding(horizontal = 4.dp))
-                androidx.compose.material3.Button(
-                    onClick = {
-                        val trimmed = name.trim()
-                        if (trimmed.isNotBlank() && !submitted) {
-                            submitted = true
-                            ui.store.renamePlaylist(playlistId, trimmed)
-                            ui.onChanged()
-                            onRenamed(trimmed)
-                        }
-                    },
-                    enabled = name.isNotBlank() && !submitted,
-                    colors = androidx.compose.material3.ButtonDefaults.buttonColors(
-                        containerColor = So.Accent, contentColor = So.OnAccent,
-                    ),
-                ) { Text("Save") }
+            Column(Modifier.fillMaxWidth().padding(20.dp)) {
+                Text(
+                    "Rename playlist", color = So.Text,
+                    style = androidx.compose.material3.MaterialTheme.typography.titleLarge,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                )
+                Spacer(Modifier.height(16.dp))
+                PlaylistNameField(
+                    value = name,
+                    onValueChange = { name = it },
+                    placeholder = "Playlist name",
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(16.dp))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = onDismiss) { Text("Cancel", color = So.Muted) }
+                    Spacer(Modifier.padding(horizontal = 4.dp))
+                    androidx.compose.material3.Button(
+                        onClick = {
+                            val trimmed = name.trim()
+                            if (trimmed.isNotBlank() && !submitted) {
+                                submitted = true
+                                ui.store.renamePlaylist(playlistId, trimmed)
+                                ui.onChanged()
+                                onRenamed(trimmed)
+                            }
+                        },
+                        enabled = name.isNotBlank() && !submitted,
+                        colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                            containerColor = So.Accent, contentColor = So.OnAccent,
+                        ),
+                    ) { Text("Save") }
+                }
             }
         }
     }
 }
 
-/**
- * Add-to-Playlist popup — v1.1.8 (item 3) full redesign: the old
- * bare AlertDialog ("very basic, not fits to UI" — user) is now a
- * themed card matching the app in both modes: a proper header
- * naming the track, a FIXED create-new block at the top (styled
- * field + Create, never scrolls away), playlist rows with cover
- * thumbnails (first track's art, else the artwork placeholder) and
- * song counts, and a brief "Added to …" confirmation that closes
- * the popup. Used everywhere this popup appears (player button,
- * track options sheet). Back semantics unchanged (v1.1.4): system
- * Back / Cancel = [onBack] (one level), a completed add =
- * [onDone].
- */
 @Composable
 fun AddToPlaylistDialog(
     ui: SonoraUi,
@@ -435,20 +428,13 @@ fun AddToPlaylistDialog(
     onDone: () -> Unit,
     onBack: () -> Unit = onDone,
 ) {
-    // v1.1.9 (AUDIT P1-8): playlist + cover resolution is store IO —
-    // it runs in produceState on Dispatchers.IO, never inside
-    // composition (the old remember{} walked the store per dialog).
     var playlistsVersion by remember { mutableIntStateOf(0) }
     val playlists by produceState<List<PlaylistInfo>>(emptyList(), playlistsVersion) {
         value = withContext(Dispatchers.IO) { ui.store.playlists() }
     }
-    // Brief confirmation: the playlist just added to; the card
-    // swaps to the confirmation, pauses, then closes via onDone.
     var addedTo by remember { mutableStateOf<String?>(null) }
-    // v1.1.9 (AUDIT P2-2): submit lock — the first accepted tap on a
-    // row or on Create wins; every later tap is inert, so a
-    // double-tap can never add twice or create a duplicate.
     var submitted by remember { mutableStateOf(false) }
+    val haptic = rememberProHaptic()
     androidx.compose.runtime.LaunchedEffect(addedTo) {
         if (addedTo != null) {
             kotlinx.coroutines.delay(900)
@@ -458,12 +444,11 @@ fun AddToPlaylistDialog(
     fun addTo(playlistId: Long, name: String) {
         if (submitted) return
         submitted = true
+        haptic(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
         ui.store.addToPlaylist(playlistId, track)
         ui.onChanged()
         addedTo = name
     }
-    // Cover per playlist = its first track's artwork (resolved
-    // local-first, then saved payloads); null → placeholder tile.
     val covers by produceState<Map<Long, String?>>(emptyMap(), playlists) {
         value = withContext(Dispatchers.IO) {
             playlists.associate { playlist ->
@@ -474,118 +459,112 @@ fun AddToPlaylistDialog(
     }
 
     androidx.compose.ui.window.Dialog(onDismissRequest = onBack) {
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .clip(androidx.compose.foundation.shape.RoundedCornerShape(24.dp))
-                .background(So.Surface)
-                .padding(20.dp),
+        GlassSurface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp),
+            strong = true,
         ) {
-            val done = addedTo
-            if (done != null) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        Modifier.size(40.dp)
-                            .clip(androidx.compose.foundation.shape.CircleShape)
-                            .background(So.Accent),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            Icons.Filled.Check, contentDescription = null,
-                            tint = So.OnAccent, modifier = Modifier.size(22.dp),
-                        )
-                    }
-                    Spacer(Modifier.padding(horizontal = 6.dp))
-                    Column {
-                        Text(
-                            "Added to $done", color = So.Text,
-                            style = androidx.compose.material3.MaterialTheme.typography.titleMedium,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            track.title, color = So.Muted,
-                            style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                return@Column
-            }
-            // Header.
-            Text(
-                "Add to playlist", color = So.Text,
-                style = androidx.compose.material3.MaterialTheme.typography.titleLarge,
-                fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
-            )
-            Text(
-                "${track.title} • ${track.artist}", color = So.Muted,
-                style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
-                maxLines = 1, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(top = 2.dp),
-            )
-            Spacer(Modifier.height(16.dp))
-            // Fixed create-new block (top, never scrolls away) —
-            // the SHARED row (v1.1.9): single-line non-wrapping
-            // "New playlist" field, submit-locked Create. Creating
-            // here also adds the track, in ONE store transaction
-            // (AUDIT P2-1).
-            CreatePlaylistRow(
-                onCreate = { name ->
-                    if (!submitted) {
-                        submitted = true
-                        val id = ui.store.createPlaylistWithTracks(name, listOf(track))
-                        ui.onChanged()
-                        playlistsVersion++
-                        if (id > 0) addedTo = name
-                    }
-                },
-            )
-            Spacer(Modifier.height(8.dp))
-            Box(Modifier.fillMaxWidth().height(1.dp).background(So.Border))
-            // Playlist rows.
-            if (playlists.isEmpty()) {
-                Text(
-                    "No playlists yet — create your first one above.",
-                    color = So.Muted,
-                    style = androidx.compose.material3.MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.padding(vertical = 16.dp),
-                )
-            } else {
-                LazyColumn(Modifier.heightIn(max = 320.dp)) {
-                    items(playlists, key = { it.id }) { playlist ->
-                        Row(
-                            Modifier.fillMaxWidth()
-                                .clickable { addTo(playlist.id, playlist.name) }
-                                .padding(vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+            Column(Modifier.fillMaxWidth().padding(20.dp)) {
+                val done = addedTo
+                if (done != null) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            Modifier.size(40.dp)
+                                .clip(androidx.compose.foundation.shape.CircleShape)
+                                .background(So.Accent),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            ArtworkImage(covers[playlist.id], 48.dp, 8.dp)
-                            Spacer(Modifier.padding(horizontal = 6.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    playlist.name, color = So.Text,
-                                    style = androidx.compose.material3.MaterialTheme.typography.titleMedium,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    if (playlist.trackCount == 1) "1 song" else "${playlist.trackCount} songs",
-                                    color = So.Muted,
-                                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
-                                )
-                            }
                             Icon(
-                                Icons.Filled.Add, contentDescription = "Add to ${playlist.name}",
-                                tint = So.Accent, modifier = Modifier.size(22.dp),
+                                Icons.Filled.Check, contentDescription = null,
+                                tint = So.OnAccent, modifier = Modifier.size(22.dp),
+                            )
+                        }
+                        Spacer(Modifier.padding(horizontal = 6.dp))
+                        Column {
+                            Text(
+                                "Added to $done", color = So.Text,
+                                style = androidx.compose.material3.MaterialTheme.typography.titleMedium,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                track.title, color = So.Muted,
+                                style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
+                    return@Column
                 }
-            }
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
-            ) {
-                TextButton(onClick = onBack) { Text("Cancel", color = So.Muted) }
+                Text(
+                    "Add to playlist", color = So.Text,
+                    style = androidx.compose.material3.MaterialTheme.typography.titleLarge,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                )
+                Text(
+                    "${track.title} • ${track.artist}", color = So.Muted,
+                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+                Spacer(Modifier.height(16.dp))
+                CreatePlaylistRow(
+                    onCreate = { name ->
+                        if (!submitted) {
+                            submitted = true
+                            haptic(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                            val id = ui.store.createPlaylistWithTracks(name, listOf(track))
+                            ui.onChanged()
+                            playlistsVersion++
+                            if (id > 0) addedTo = name
+                        }
+                    },
+                )
+                Spacer(Modifier.height(8.dp))
+                Box(Modifier.fillMaxWidth().height(1.dp).background(So.GlassBorder))
+                if (playlists.isEmpty()) {
+                    Text(
+                        "No playlists yet — create your first one above.",
+                        color = So.Muted,
+                        style = androidx.compose.material3.MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.padding(vertical = 16.dp),
+                    )
+                } else {
+                    LazyColumn(Modifier.heightIn(max = 320.dp)) {
+                        items(playlists, key = { it.id }) { playlist ->
+                            Row(
+                                Modifier.fillMaxWidth()
+                                    .clickable { addTo(playlist.id, playlist.name) }
+                                    .padding(vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                ArtworkImage(covers[playlist.id], 48.dp, 8.dp)
+                                Spacer(Modifier.padding(horizontal = 6.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        playlist.name, color = So.Text,
+                                        style = androidx.compose.material3.MaterialTheme.typography.titleMedium,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        if (playlist.trackCount == 1) "1 song" else "${playlist.trackCount} songs",
+                                        color = So.Muted,
+                                        style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                                    )
+                                }
+                                Icon(
+                                    Icons.Filled.Add, contentDescription = "Add to ${playlist.name}",
+                                    tint = So.Accent, modifier = Modifier.size(22.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = onBack) { Text("Cancel", color = So.Muted) }
+                }
             }
         }
     }
@@ -760,13 +739,42 @@ fun QueueSheet(ui: SonoraUi, onDismiss: () -> Unit) {
                             Text(track.artist, color = So.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
                         }
-                        IconButton(onClick = { controller.moveItem(index, index - 1) }, modifier = Modifier.size(48.dp)) {
-                            Icon(Icons.Filled.KeyboardArrowUp, contentDescription = "Move ${track.title} up", tint = So.Muted)
+                        val rowHaptic = rememberProHaptic()
+                        IconButton(
+                            onClick = {
+                                rowHaptic(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                                controller.moveItem(index, index - 1)
+                            },
+                            enabled = index > 0,
+                            modifier = Modifier.size(48.dp),
+                        ) {
+                            Icon(
+                                Icons.Filled.KeyboardArrowUp,
+                                contentDescription = "Move ${track.title} up",
+                                tint = if (index > 0) So.Muted else So.Muted.copy(alpha = 0.35f),
+                            )
                         }
-                        IconButton(onClick = { controller.moveItem(index, index + 1) }, modifier = Modifier.size(48.dp)) {
-                            Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "Move ${track.title} down", tint = So.Muted)
+                        IconButton(
+                            onClick = {
+                                rowHaptic(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                                controller.moveItem(index, index + 1)
+                            },
+                            enabled = index < queue.lastIndex,
+                            modifier = Modifier.size(48.dp),
+                        ) {
+                            Icon(
+                                Icons.Filled.KeyboardArrowDown,
+                                contentDescription = "Move ${track.title} down",
+                                tint = if (index < queue.lastIndex) So.Muted else So.Muted.copy(alpha = 0.35f),
+                            )
                         }
-                        IconButton(onClick = { controller.removeAt(index) }, modifier = Modifier.size(48.dp)) {
+                        IconButton(
+                            onClick = {
+                                rowHaptic(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                                controller.removeAt(index)
+                            },
+                            modifier = Modifier.size(48.dp),
+                        ) {
                             Icon(Icons.Filled.Delete, contentDescription = "Remove ${track.title} from queue", tint = So.Muted)
                         }
                     }
@@ -786,9 +794,6 @@ fun QueueSheet(ui: SonoraUi, onDismiss: () -> Unit) {
                     )
                     TextButton(onClick = {
                         if (saveName.isNotBlank()) {
-                            // v1.1.9 (AUDIT P2-1): create + fill in
-                            // ONE transaction, not a create followed
-                            // by per-track inserts.
                             ui.store.createPlaylistWithTracks(saveName.trim(), queue)
                             ui.onChanged()
                             saving = false
@@ -806,28 +811,19 @@ fun QueueSheet(ui: SonoraUi, onDismiss: () -> Unit) {
     }
 }
 
-/**
- * Audio & Metadata Info dialog — v1.1.3 professional rebuild:
- * rows with genuinely unknown values are OMITTED (no "—" filler),
- * stream URLs show in short form (host + filename) with a Copy
- * full-URL action, and the attribution is a single ellipsised line.
- * Values come from real track/file/player data only.
- */
 @Composable
 fun AudioInfoDialog(track: AudioTrack, info: AudioFormatInfo, onDismiss: () -> Unit) {
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     val isUrl = info.pathOrUrl.startsWith("http://") || info.pathOrUrl.startsWith("https://")
     val rows = buildList {
         add("Codec" to info.codec)
-        // v1.1.9: shortened from "Container / MIME" — the long label
-        // wrapped onto two lines in the label column.
         info.mimeType?.takeIf { it.isNotBlank() }?.let { add("Container" to it) }
         if (info.sampleRateHz > 0) add("Sample rate" to "${info.sampleRateHz} Hz")
         if (info.bitDepth > 0) add("Bit depth" to "${info.bitDepth}-bit")
         if (info.bitrateKbps > 0) add("Bitrate" to "${info.bitrateKbps} kbps")
         if (info.channels > 0) add("Channels" to info.channels.toString())
         add("Duration" to SonoraLogic.formatDuration(info.durationMs))
-        // v1.1.9 (brand sweep): neutral source name ("Online").
         add("Source" to SonoraLogic.sourceDisplayName(track.sourceType))
         add((if (isUrl) "Stream URL" else "Path") to SonoraLogic.shortenUrl(info.pathOrUrl))
         info.replayGain?.let { rg ->
@@ -836,12 +832,6 @@ fun AudioInfoDialog(track: AudioTrack, info: AudioFormatInfo, onDismiss: () -> U
             rg.trackPeak?.let { add("ReplayGain peak" to "%.4f".format(it)) }
         }
     }
-    // v1.1.9 (UI sweep — this dialog is the reference specimen):
-    // themed surface/title/text from So tokens, BOTH actions in
-    // So.Accent (they rendered Material-default GREEN before), no
-    // label wraps (single-line, ellipsised, widened column), and no
-    // raw value wraps (single-line ellipsis — the stream URL shows
-    // host + filename via shortenUrl, on ONE line).
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = So.Surface,
@@ -851,6 +841,7 @@ fun AudioInfoDialog(track: AudioTrack, info: AudioFormatInfo, onDismiss: () -> U
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(track.title, color = So.Text, style = androidx.compose.material3.MaterialTheme.typography.titleMedium)
+                Box(Modifier.fillMaxWidth().height(1.dp).background(So.GlassBorder))
                 rows.forEach { (label, value) ->
                     Row(Modifier.fillMaxWidth()) {
                         Text(label, color = So.Muted, modifier = Modifier.weight(0.40f),
@@ -861,9 +852,6 @@ fun AudioInfoDialog(track: AudioTrack, info: AudioFormatInfo, onDismiss: () -> U
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
-                // v1.1.9 (brand sweep): the brand prefix older
-                // payloads carry ("JioSaavn — …") is stripped at
-                // display time; a brand-only line disappears.
                 SonoraLogic.displayAttribution(info.attribution)?.let { attribution ->
                     Text(
                         attribution,
@@ -879,7 +867,10 @@ fun AudioInfoDialog(track: AudioTrack, info: AudioFormatInfo, onDismiss: () -> U
         },
         dismissButton = {
             if (isUrl) {
-                TextButton(onClick = { clipboard.setText(AnnotatedString(info.pathOrUrl)) }) {
+                TextButton(onClick = {
+                    clipboard.setText(AnnotatedString(info.pathOrUrl))
+                    android.widget.Toast.makeText(context, "Stream URL copied", android.widget.Toast.LENGTH_SHORT).show()
+                }) {
                     Text("Copy URL", color = So.Accent)
                 }
             }

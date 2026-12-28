@@ -19,41 +19,63 @@ import org.json.JSONObject
 class JamendoSource : MusicSource {
     override val sourceType: String = SourceTypes.JAMENDO
 
+    @Volatile override var lastError: String? = null
+        private set
+
+    @Volatile override var lastSearchError: String? = null
+        private set
+
     fun isConfigured(): Boolean = SonoraLogic.jamendoEnabled(BuildConstants.JAMENDO_CLIENT_ID)
 
     private fun mapTrack(j: JSONObject): AudioTrack? =
         com.sonora.audio.data.DtoMappers.jamendoTrack(j)
 
-    private suspend fun fetch(path: String): List<AudioTrack> {
-        if (!isConfigured()) return emptyList() // blank key: short-circuit, no call
+    private data class FetchOutcome(val tracks: List<AudioTrack>, val error: String?)
+
+    private suspend fun fetchWithOutcome(path: String): FetchOutcome {
+        if (!isConfigured()) return FetchOutcome(emptyList(), null) // blank key: short-circuit, no call
         val sep = if (path.contains('?')) "&" else "?"
-        val url = "https://api.jamendo.com/v3.0/$path${sep}client_id=${BuildConstants.JAMENDO_CLIENT_ID}&format=json"
+        val key = URLEncoder.encode(BuildConstants.JAMENDO_CLIENT_ID, "UTF-8")
+        val url = "https://api.jamendo.com/v3.0/$path${sep}client_id=$key&format=json"
         // v1.1.9: cancellable like the other sources (AUDIT P1-4).
-        val body = Http.getCancellable(url) ?: return emptyList()
-        val arr = try { JSONObject(body).optJSONArray("results") } catch (_: Throwable) { null }
-            ?: return emptyList()
+        val (code, body) = Http.getWithCodeCancellable(url)
+        if (code !in 200..299 || body == null) {
+            return FetchOutcome(emptyList(), "Jamendo request failed (HTTP $code)")
+        }
+        val arr = try { JSONObject(body).optJSONArray("results") } catch (_: Throwable) {
+            return FetchOutcome(emptyList(), "Jamendo reply unreadable")
+        } ?: return FetchOutcome(emptyList(), null)
         val out = ArrayList<AudioTrack>()
         for (i in 0 until arr.length()) {
             arr.optJSONObject(i)?.let { mapTrack(it)?.let { t -> if (t.mediaUri.isNotBlank()) out += t } }
         }
-        return out
+        return FetchOutcome(out, null)
     }
 
     override suspend fun search(query: String): List<AudioTrack> = withContext(Dispatchers.IO) {
-        if (!isConfigured()) return@withContext emptyList()
+        if (!isConfigured()) {
+            lastSearchError = null
+            return@withContext emptyList()
+        }
         val q = URLEncoder.encode(query.trim(), "UTF-8")
-        fetch("tracks/?search=$q&limit=20")
+        val outcome = fetchWithOutcome("tracks/?search=$q&limit=20")
+        lastSearchError = outcome.error
+        outcome.tracks
     }
 
     override suspend fun getTrending(): List<AudioTrack> = withContext(Dispatchers.IO) {
         if (!isConfigured()) return@withContext emptyList()
-        fetch("tracks/?order=popularity_total&limit=20")
+        val outcome = fetchWithOutcome("tracks/?order=popularity_total&limit=20")
+        lastError = outcome.error
+        outcome.tracks
     }
 
     override suspend fun getTrack(id: String): AudioTrack? = withContext(Dispatchers.IO) {
         if (!isConfigured()) return@withContext null
-        val raw = id.removePrefix("jamendo_")
-        fetch("tracks/?id=$raw&limit=1").firstOrNull()
+        val raw = URLEncoder.encode(id.removePrefix("jamendo_"), "UTF-8")
+        val outcome = fetchWithOutcome("tracks/?id=$raw&limit=1")
+        if (outcome.error != null) lastError = outcome.error
+        outcome.tracks.firstOrNull()
     }
 
     override fun getStreamUrl(track: AudioTrack): String = track.mediaUri

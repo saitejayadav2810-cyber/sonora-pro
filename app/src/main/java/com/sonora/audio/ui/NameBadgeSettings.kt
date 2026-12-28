@@ -42,49 +42,54 @@ import com.sonora.audio.data.SonoraLogic
  * — no stock colours, single-line fields only.
  */
 
-/** The pinned live preview: Home's header strip, exactly as Home renders it. */
+/** The pinned live preview: Home's header strip, inside a floating glass card. */
 @Composable
 private fun NameBadgePreview(cfg: SonoraLogic.BadgeConfig) {
-    Column(
-        Modifier.fillMaxWidth().background(So.Background)
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+    GlassSurface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        shape = androidx.compose.foundation.shape.RoundedCornerShape(So.CardCorner),
+        strong = true,
     ) {
-        Text(
-            "LIVE PREVIEW — HOME HEADER",
-            color = So.Muted, style = MaterialTheme.typography.labelSmall,
-        )
-        Spacer(Modifier.height(6.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column {
-                Text(
-                    "Good evening",
-                    style = MaterialTheme.typography.headlineSmall,
-                    color = So.Text, fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    "Sonora Pro",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = So.Muted,
-                )
-            }
-            Box(
-                Modifier.weight(1f),
-                // v1.1.18: the preview honours the same Home
-                // alignment the badge will get.
-                contentAlignment = when (cfg.homeAlign) {
-                    SonoraLogic.BADGE_ALIGN_LEFT -> Alignment.CenterStart
-                    SonoraLogic.BADGE_ALIGN_RIGHT -> Alignment.CenterEnd
-                    else -> Alignment.Center
-                },
-            ) {
-                NameBadge(config = cfg)
-            }
-            Icon(
-                Icons.Filled.Search,
-                contentDescription = null,
-                tint = So.Text,
-                modifier = Modifier.size(24.dp),
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+        ) {
+            Text(
+                "LIVE PREVIEW — HOME HEADER",
+                color = So.Muted, style = MaterialTheme.typography.labelSmall,
             )
+            Spacer(Modifier.height(6.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column {
+                    Text(
+                        "Good evening",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = So.Text, fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        "Sonora Pro",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = So.Muted,
+                    )
+                }
+                Box(
+                    Modifier.weight(1f),
+                    contentAlignment = when (cfg.homeAlign) {
+                        SonoraLogic.BADGE_ALIGN_LEFT -> Alignment.CenterStart
+                        SonoraLogic.BADGE_ALIGN_RIGHT -> Alignment.CenterEnd
+                        else -> Alignment.Center
+                    },
+                ) {
+                    NameBadge(config = cfg)
+                }
+                Icon(
+                    Icons.Filled.Search,
+                    contentDescription = null,
+                    tint = So.Text,
+                    modifier = Modifier.size(24.dp),
+                )
+            }
         }
     }
 }
@@ -115,12 +120,13 @@ private fun BadgeSliderRow(
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun BadgeSwatchRow(selected: Long, onPick: (Long) -> Unit) {
+    val haptic = rememberProHaptic()
     androidx.compose.foundation.layout.FlowRow(
         Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
         horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(10.dp),
         verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(10.dp),
     ) {
-        SonoraLogic.BADGE_SWATCHES.forEach { argb ->
+        SonoraLogic.BADGE_SWATCHES.forEachIndexed { idx, argb ->
             val isSelected = argb == selected
             Box(
                 Modifier.size(36.dp)
@@ -130,10 +136,13 @@ private fun BadgeSwatchRow(selected: Long, onPick: (Long) -> Unit) {
                         if (isSelected) {
                             Modifier.border(3.dp, So.Accent, CircleShape)
                         } else {
-                            Modifier.border(1.dp, So.Border, CircleShape)
+                            Modifier.border(1.dp, So.GlassBorder, CircleShape)
                         },
                     )
-                    .clickable { onPick(argb) },
+                    .clickable(onClickLabel = "Select color swatch ${idx + 1}") {
+                        haptic(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                        onPick(argb)
+                    },
             ) {}
         }
     }

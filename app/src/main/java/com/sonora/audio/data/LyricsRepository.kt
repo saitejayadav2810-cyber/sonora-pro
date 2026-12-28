@@ -24,12 +24,13 @@ object LyricsRepository {
                 if (lines.isNotEmpty()) return@withContext lines
             }
             // 2) LRCLIB fallback
+            if (track.title.isBlank()) return@withContext emptyList()
             val enc = { s: String -> URLEncoder.encode(s, "UTF-8") }
             val durationSec = if (track.durationMs > 0) track.durationMs / 1000 else 0
             val url = "https://lrclib.net/api/get?artist_name=${enc(track.artist)}" +
                 "&track_name=${enc(track.title)}&album_name=${enc(track.album)}" +
                 (if (durationSec > 0) "&duration=$durationSec" else "")
-            val body = runCatching { Http.get(url, timeoutSec = 10) }.getOrNull() ?: return@withContext emptyList()
+            val body = Http.getCancellable(url, timeoutSec = 10L) ?: return@withContext emptyList()
             val synced = runCatching { JSONObject(body).optString("syncedLyrics") }.getOrDefault("")
             if (synced.isBlank()) return@withContext emptyList()
             DspLogic.parseLrc(synced)

@@ -2,7 +2,6 @@ import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
 }
 
@@ -18,14 +17,18 @@ fun sonoraKey(name: String, default: String = ""): String =
 
 android {
     namespace = "com.sonora.audio"
-    compileSdk = 36
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 1
+        }
+    }
 
     defaultConfig {
         applicationId = "com.sonora.pro"
         minSdk = 26
         targetSdk = 34
-        versionCode = 44
-        versionName = "1.1.41-pro"
+        versionCode = 45
+        versionName = "1.2.0-pro"
 
         buildConfigField("String", "JAMENDO_CLIENT_ID", "\"${sonoraKey("JAMENDO_CLIENT_ID")}\"")
         buildConfigField("String", "AUDIUS_APP_NAME", "\"${sonoraKey("AUDIUS_APP_NAME", "SonoraPro")}\"")
@@ -43,9 +46,6 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-    }
-    kotlinOptions {
-        jvmTarget = "17"
     }
     buildFeatures {
         compose = true

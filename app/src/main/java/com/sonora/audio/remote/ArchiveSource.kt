@@ -8,33 +8,23 @@ import com.sonora.audio.data.DtoMappers
 import com.sonora.audio.data.SonoraLogic
 import com.sonora.audio.data.SourceTypes
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 /**
- * Internet Archive source (no API key).
- *
- * v1.1.1 search overhaul (Telugu/movie search returned nothing on slow
- * networks in v1.1.0):
- * - Title-first querying: movie soundtracks live in ONE Archive item
- *   whose title carries the movie name, so title:() matches are fetched
- *   first, then widened with full-text docs, then (only if both stages
- *   found zero documents) a loose OR keyword fallback.
- * - The metadata stage is bounded (6 items in flight) with one retry
- *   per item; failures are written to DiagLog with a reason instead of
- *   being silently dropped.
- * - Results are cached behind a Mutex: concurrent search/getAlbums/
- *   getArtists calls for the same query share ONE network pass (the
- *   v1.1.0 lastQuery race re-ran the whole search three times).
- * - Multi-song items are exposed as albums/playlists: [playlists] and
- *   [albumTracks] build one playable track per unique song.
+ * Internet Archive source (no API key) with bounded LRU caches,
+ * single-flight metadata coalescing, Semaphore-bounded concurrency,
+ * and race-free per-call error reporting.
  */
 class ArchiveSource : MusicSource {
     override val sourceType: String = SourceTypes.ARCHIVE
@@ -53,71 +43,100 @@ class ArchiveSource : MusicSource {
         val songCount: Int,
     )
 
-    private val cacheMutex = Mutex()
-    // v1.1.9 (AUDIT P1-4): the mutex no longer wraps the NETWORK
-    // pass (a superseded search used to hold it and delay the new
-    // query behind itself), so the caches are concurrent maps and
-    // the lock guards only the search-cache read/write.
-    private val searchCache = java.util.concurrent.ConcurrentHashMap<String, List<AudioTrack>>()
-    private val itemCache = java.util.concurrent.ConcurrentHashMap<String, ItemInfo>()
-    private val metadataCache = java.util.concurrent.ConcurrentHashMap<String, JSONObject>()
+    private companion object {
+        const val SEARCH_CACHE_CAP = 30
+        const val ITEM_CACHE_CAP = 200
+        const val META_CACHE_CAP = 150
+        const val METADATA_CONCURRENCY = 6
+
+        fun <V> lruMap(maxEntries: Int): MutableMap<String, V> =
+            object : LinkedHashMap<String, V>(32, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, V>?): Boolean =
+                    size > maxEntries
+            }
+    }
+
+    private val searchCache = lruMap<List<AudioTrack>>(SEARCH_CACHE_CAP)
+    private val itemCache = lruMap<ItemInfo>(ITEM_CACHE_CAP)
+    private val metadataCache = lruMap<JSONObject>(META_CACHE_CAP)
+    private val metadataSem = Semaphore(METADATA_CONCURRENCY)
+    private val metadataLocks = ConcurrentHashMap<String, Mutex>()
+
+    private fun cachedSearch(key: String): List<AudioTrack>? =
+        synchronized(searchCache) { searchCache[key] }
+
+    private fun putSearch(key: String, tracks: List<AudioTrack>) {
+        synchronized(searchCache) { searchCache[key] = tracks }
+    }
+
+    private fun cachedItem(identifier: String): ItemInfo? =
+        synchronized(itemCache) { itemCache[identifier] }
+
+    private fun putItem(identifier: String, info: ItemInfo) {
+        synchronized(itemCache) { itemCache[identifier] = info }
+    }
 
     override suspend fun search(query: String): List<AudioTrack> = withContext(Dispatchers.IO) {
-        val key = query.trim().lowercase()
-        cacheMutex.withLock { searchCache[key] }?.let {
+        val clean = query.trim()
+        val key = clean.lowercase()
+        cachedSearch(key)?.let {
             lastSearchError = null
             return@withContext it
         }
-        val results = runSearch(query.trim())
-        val err = lastError
-        if (err == null) {
-            cacheMutex.withLock { searchCache[key] = results }
-        }
-        // v1.1.9: snapshot THIS call's outcome for search status lines.
+        val (results, err) = runSearch(clean)
+        if (err == null) putSearch(key, results)
         lastSearchError = err
         results
     }
 
-    private suspend fun runSearch(query: String): List<AudioTrack> {
+    private data class DocsOutcome(
+        val docs: List<Triple<String, String, String>>,
+        val error: String?,
+    )
+
+    private suspend fun runSearch(query: String): Pair<List<AudioTrack>, String?> {
         // Stage 1: title matches (movie OSTs, named collections).
-        val titleDocs = fetchDocs(SonoraLogic.archiveTitleQuery(query), limit = 20, sortByDownloads = false)
+        val titleOut = fetchDocs(SonoraLogic.archiveTitleQuery(query), limit = 20, sortByDownloads = false)
         // Stage 2: full-text widening when the title stage is thin.
-        val fullDocs = if (titleDocs.size < 5) {
+        val fullOut = if (titleOut.docs.size < 5) {
             fetchDocs(SonoraLogic.archiveFullTextQuery(query), limit = 20, sortByDownloads = false)
-        } else emptyList()
-        var docs = (titleDocs + fullDocs).distinctBy { it.first }
+        } else DocsOutcome(emptyList(), null)
+        var docs = (titleOut.docs + fullOut.docs).distinctBy { it.first }
+        var error = if (docs.isEmpty()) (titleOut.error ?: fullOut.error) else null
         // Stage 3: loose OR fallback only when nothing was found at all.
-        if (SonoraLogic.archiveShouldFallback(docs.size)) {
+        if (SonoraLogic.archiveShouldFallback(docs.size) && error == null) {
             DiagLog.log("Archive", "strict search empty for '$query', trying keyword fallback")
-            docs = fetchDocs(SonoraLogic.archiveFallbackQuery(query), limit = 20, sortByDownloads = true)
+            val fb = fetchDocs(SonoraLogic.archiveFallbackQuery(query), limit = 20, sortByDownloads = true)
+            docs = fb.docs
+            if (docs.isEmpty()) error = fb.error
         }
         if (docs.isEmpty()) {
             DiagLog.log("Archive", "no documents for '$query'")
-            return emptyList()
+            return emptyList<AudioTrack>() to error
         }
-        return mapDocsBounded(docs)
+        return mapDocsBounded(docs) to null
     }
 
-    /** One advancedsearch call; returns (identifier, title, creator) triples. */
-    private suspend fun fetchDocs(q: String, limit: Int, sortByDownloads: Boolean): List<Triple<String, String, String>> {
+    /** One advancedsearch call; returns (identifier, title, creator) triples plus per-call error. */
+    private suspend fun fetchDocs(
+        q: String,
+        limit: Int,
+        sortByDownloads: Boolean,
+    ): DocsOutcome {
         val enc = URLEncoder.encode(q, "UTF-8")
         var url = "https://archive.org/advancedsearch.php?q=$enc" +
             "&fl[]=identifier&fl[]=title&fl[]=creator&rows=$limit&output=json"
         if (sortByDownloads) url += "&sort[]=downloads+desc"
-        // v1.1.9: cancellable — superseded searches stop here.
         val (code, body) = Http.getWithCodeCancellable(url)
         if (code !in 200..299 || body == null) {
-            lastError = "Archive search failed (HTTP $code)"
             DiagLog.log("Archive", "advancedsearch HTTP $code for query: $q")
-            return emptyList()
+            return DocsOutcome(emptyList(), "Archive search failed (HTTP $code)")
         }
-        lastError = null
         val docs = try {
             JSONObject(body).getJSONObject("response").getJSONArray("docs")
         } catch (e: Throwable) {
-            lastError = "Archive search reply unreadable"
             DiagLog.log("Archive", "advancedsearch parse failed: ${e.message}")
-            return emptyList()
+            return DocsOutcome(emptyList(), "Archive search reply unreadable")
         }
         val out = ArrayList<Triple<String, String, String>>()
         for (i in 0 until docs.length()) {
@@ -130,22 +149,23 @@ class ArchiveSource : MusicSource {
                 d.optString("creator").ifBlank { "Internet Archive" },
             )
         }
-        return out
+        return DocsOutcome(out, null)
     }
 
-    /** Metadata mapping with bounded concurrency (6 in flight) — no burst drops. */
+    /** Metadata mapping with sliding-window Semaphore concurrency (6 in flight). */
     private suspend fun mapDocsBounded(docs: List<Triple<String, String, String>>): List<AudioTrack> =
         coroutineScope {
-            docs.chunked(6).flatMap { chunk ->
-                chunk.map { (id, title, creator) ->
-                    async { trackFromMetadata(id, title, creator) }
-                }.awaitAll()
-            }.filterNotNull()
+            docs.map { (id, title, creator) ->
+                async {
+                    metadataSem.withPermit {
+                        trackFromMetadata(id, title, creator)
+                    }
+                }
+            }.awaitAll().filterNotNull()
         }
 
     private suspend fun trackFromMetadata(identifier: String, title: String, creator: String): AudioTrack? {
         val root = metadata(identifier) ?: run {
-            // One retry on transport failure before giving up on the item.
             delay(300)
             metadata(identifier)
         } ?: run {
@@ -156,36 +176,59 @@ class ArchiveSource : MusicSource {
         if (track == null) {
             DiagLog.log("Archive", "item dropped $identifier: ${DtoMappers.archiveDropReason(root)}")
         } else {
-            itemCache[identifier] = ItemInfo(
-                identifier = identifier,
-                title = title,
-                creator = creator,
-                songCount = DtoMappers.archiveSongCount(root),
+            putItem(
+                identifier,
+                ItemInfo(
+                    identifier = identifier,
+                    title = title,
+                    creator = creator,
+                    songCount = DtoMappers.archiveSongCount(root),
+                ),
             )
         }
         return track
     }
 
+    /** Single-flight per-identifier metadata fetch backed by bounded LRU cache. */
     private suspend fun metadata(identifier: String): JSONObject? {
-        metadataCache[identifier]?.let { return it }
-        val body = Http.getCancellable("https://archive.org/metadata/$identifier") ?: return null
-        val root = try { JSONObject(body) } catch (_: Throwable) { return null }
-        metadataCache[identifier] = root
-        return root
+        val cleanId = identifier.trim()
+        if (cleanId.isEmpty() || cleanId == "." || cleanId == ".." || cleanId.contains('/') || cleanId.contains('\\')) {
+            return null
+        }
+        synchronized(metadataCache) { metadataCache[cleanId] }?.let { return it }
+        val lock = metadataLocks.getOrPut(cleanId) { Mutex() }
+        return try {
+            lock.withLock {
+                synchronized(metadataCache) { metadataCache[cleanId] }?.let { return@withLock it }
+                val encId = URLEncoder.encode(cleanId, "UTF-8").replace("+", "%20")
+                val body = Http.getCancellable("https://archive.org/metadata/$encId") ?: return@withLock null
+                val root = try { JSONObject(body) } catch (_: Throwable) { return@withLock null }
+                synchronized(metadataCache) { metadataCache[cleanId] = root }
+                root
+            }
+        } finally {
+            if (!lock.isLocked) metadataLocks.remove(cleanId, lock)
+        }
     }
 
     /** Home carousel: most-downloaded public-domain classics. */
     override suspend fun getTrending(): List<AudioTrack> = withContext(Dispatchers.IO) {
-        val docs = fetchDocs(
+        val out = fetchDocs(
             "mediatype:audio AND subject:(classical) AND -subject:(podcast)",
             limit = 10, sortByDownloads = true,
         )
-        mapDocsBounded(docs)
+        lastError = out.error
+        mapDocsBounded(out.docs)
     }
 
     override suspend fun getTrack(id: String): AudioTrack? = withContext(Dispatchers.IO) {
-        val identifier = id.removePrefix("archive_")
-        trackFromMetadata(identifier, identifier, "Internet Archive")
+        val stripped = id.removePrefix("archive_")
+        val tail = stripped.substringAfterLast('_', "")
+        if (tail.toIntOrNull() != null && stripped.contains('_')) {
+            val baseId = stripped.substringBeforeLast('_')
+            albumTracks(baseId).firstOrNull { it.id == id }?.let { return@withContext it }
+        }
+        trackFromMetadata(stripped, stripped, "Internet Archive")
     }
 
     override fun getStreamUrl(track: AudioTrack): String = track.mediaUri
@@ -214,7 +257,7 @@ class ArchiveSource : MusicSource {
         val tracks = search(query) // populates itemCache via the shared network pass
         val out = ArrayList<AlbumInfo>()
         for (track in tracks) {
-            val info = itemCache[track.id.removePrefix("archive_")] ?: continue
+            val info = cachedItem(track.id.removePrefix("archive_")) ?: continue
             if (!SonoraLogic.isPlaylistSongCount(info.songCount)) continue
             out += AlbumInfo(
                 key = "archive_playlist_" + info.identifier,
@@ -231,7 +274,7 @@ class ArchiveSource : MusicSource {
     /** All songs of one Archive item as playable tracks (album detail). */
     suspend fun albumTracks(identifier: String): List<AudioTrack> = withContext(Dispatchers.IO) {
         val root = metadata(identifier) ?: return@withContext emptyList()
-        val info = itemCache[identifier]
+        val info = cachedItem(identifier)
         DtoMappers.archiveAlbumTracks(
             root, identifier,
             info?.title ?: identifier,
@@ -239,21 +282,16 @@ class ArchiveSource : MusicSource {
         )
     }
 
-    /**
-     * Home section: movie soundtrack playlists, most downloaded
-     * first. v1.1.18 (Workstream D): the Archive query follows the
-     * Home suggestion language; the default is the Telugu query
-     * (the pre-v1.1.18 behaviour, byte-identical).
-     */
+    /** Home section: movie soundtrack playlists, most downloaded first. */
     suspend fun teluguMoviePlaylists(
         archiveQuery: String = SonoraLogic.TELUGU_PLAYLIST_QUERY,
     ): List<AlbumInfo> = withContext(Dispatchers.IO) {
-        // v1.1.9: no mutex across the network pass (see search()).
-        val docs = fetchDocs(archiveQuery, limit = 15, sortByDownloads = true)
-        mapDocsBounded(docs)
+        val outcome = fetchDocs(archiveQuery, limit = 15, sortByDownloads = true)
+        lastError = outcome.error
+        mapDocsBounded(outcome.docs)
         val out = ArrayList<AlbumInfo>()
-        for ((id, title, creator) in docs) {
-            val info = itemCache[id] ?: continue
+        for ((id, title, creator) in outcome.docs) {
+            val info = cachedItem(id) ?: continue
             if (!SonoraLogic.isPlaylistSongCount(info.songCount)) continue
             out += AlbumInfo(
                 key = "archive_playlist_$id",

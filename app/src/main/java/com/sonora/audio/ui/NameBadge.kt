@@ -29,7 +29,8 @@ import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -107,13 +108,7 @@ fun NameBadge(config: SonoraLogic.BadgeConfig, modifier: Modifier = Modifier) {
         config.caseMode,
     )
     val letterCount = displayText.count { it != ' ' }
-    val context = LocalContext.current
-    val animationsOn = remember {
-        android.provider.Settings.Global.getFloat(
-            context.contentResolver,
-            android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f,
-        ) > 0f
-    }
+    val animationsOn = rememberAnimationsEnabled()
     val animated = animationsOn && config.animMode != SonoraLogic.BADGE_ANIM_NONE
     val phase = if (animated) {
         val transition = rememberInfiniteTransition(label = "nameBadge")
@@ -161,7 +156,11 @@ fun NameBadge(config: SonoraLogic.BadgeConfig, modifier: Modifier = Modifier) {
             null
         }
     Column(
-        modifier.graphicsLayer { alpha = config.opacity.coerceIn(0f, 1f) },
+        modifier
+            .graphicsLayer { alpha = config.opacity.coerceIn(0f, 1f) }
+            .clearAndSetSemantics {
+                contentDescription = displayText
+            },
     ) {
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             var letterIndex = 0
