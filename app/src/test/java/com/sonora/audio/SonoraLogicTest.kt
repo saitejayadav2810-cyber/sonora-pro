@@ -3721,7 +3721,7 @@ class SonoraLogicTest {
             hearLeftDb = hearL, hearRightDb = hearR, hearingActive = true,
             toneTiltDb = 0f, toneBellDb = 2f, toneActive = true,
             mode = "off",
-            info = ReplayGainInfo(trackGainDb = 6f),
+            info = ReplayGainInfo(trackGainDb = 6.0),
             rgPreampDb = 3f,
         )
         // -(9 + 2) = -11 dB; mode="off" ignores ReplayGain.
@@ -3786,7 +3786,7 @@ class SonoraLogicTest {
         assertEquals("Jamendo Artist", jTrack.artist)
         assertEquals("Jamendo", jTrack.album)
         assertNull(jTrack.artworkUri)
-        assertFalse(jTrack.attribution.contains("null"))
+        assertFalse(jTrack.attribution.orEmpty().contains("null"))
 
         val saavnJson = org.json.JSONObject()
             .put("id", "abc")
