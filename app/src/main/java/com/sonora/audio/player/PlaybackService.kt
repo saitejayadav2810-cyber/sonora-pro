@@ -27,6 +27,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionError
 import androidx.media3.session.SessionResult
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -380,7 +381,7 @@ class PlaybackService : MediaSessionService() {
                             "missing" else "unknown"}",
                 )
                 return Futures.immediateFuture(
-                    SessionResult(SessionResult.RESULT_ERROR_NOT_SUPPORTED),
+                    SessionResult(SessionError.ERROR_NOT_SUPPORTED),
                 )
             }
             return try {
@@ -393,7 +394,7 @@ class PlaybackService : MediaSessionService() {
                         "${t.javaClass.simpleName}: ${t.message}",
                 )
                 Futures.immediateFuture(
-                    SessionResult(SessionResult.RESULT_ERROR_UNKNOWN),
+                    SessionResult(SessionError.ERROR_UNKNOWN),
                 )
             }
         }

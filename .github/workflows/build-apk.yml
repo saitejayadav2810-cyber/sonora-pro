@@ -38,3 +38,30 @@ jobs:
         with:
           name: app-debug
           path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Print lint errors on failure
+        if: failure()
+        run: |
+          REPORT=""
+          for f in app/build/reports/lint-results-debug.txt app/build/intermediates/lint_intermediate_text_report/debug/lintReportDebug/lint-results-debug.txt; do
+            if [ -f "$f" ]; then REPORT="$f"; break; fi
+          done
+          if [ -n "$REPORT" ]; then
+            echo "=== LINT ERROR COUNTS ($REPORT) ==="
+            grep -n ": Error:" "$REPORT" | sed -n 's/.*\[\([A-Za-z0-9_]*\)\]$/\1/p' | sort | uniq -c | sort -rn || true
+            echo "=== ALL ERROR LINES ==="
+            grep -n ": Error:" "$REPORT" || true
+            echo "=== LINT FULL REPORT (first 800 lines) ==="
+            head -n 800 "$REPORT"
+          fi
+
+      - name: Upload lint & test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-diagnostics
+          path: |
+            app/build/reports/
+            app/build/test-results/
+            app/build/intermediates/lint_intermediate_text_report/
+          if-no-files-found: ignore
