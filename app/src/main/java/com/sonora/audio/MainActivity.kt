@@ -1343,6 +1343,7 @@ private fun MainActivity.SonoraRoot(container: AppContainer) {
             }
         }
         }
+        }
 
         // Sheet-level back handlers (v1.1.4): composed after the
         // screen handlers above, so the dispatcher reaches them
