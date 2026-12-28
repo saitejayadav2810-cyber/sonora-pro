@@ -17,8 +17,16 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.List
@@ -27,6 +35,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -37,12 +46,14 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import kotlinx.coroutines.sync.withLock
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -64,9 +75,11 @@ import com.sonora.audio.remote.LocalSource
 import com.sonora.audio.remote.MusicRepository
 import com.sonora.audio.remote.SaavnSource
 import com.sonora.audio.ui.AlbumDetailScreen
+import com.sonora.audio.ui.AmbientGlowBackdrop
 import com.sonora.audio.ui.ArtistDetailScreen
 import com.sonora.audio.ui.AudioInfoDialog
 import com.sonora.audio.ui.EmptyErrorState
+import com.sonora.audio.ui.GlassSurface
 import com.sonora.audio.ui.HomeScreen
 import com.sonora.audio.ui.SectionHeader
 import com.sonora.audio.ui.ShimmerList
@@ -113,8 +126,12 @@ private suspend fun refreshAllSaavnTracks(
 
 /** Hand-wired dependency container (no Hilt — see README deviations). */
 class AppContainer private constructor(context: Context) {
-    val settings = SettingsStore(context)
-    val store = LocalStore.get(context)
+    private val appContext = context.applicationContext
+    val appScope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() + Dispatchers.Main.immediate,
+    )
+    val settings = SettingsStore(appContext)
+    val store = LocalStore.get(appContext)
     val localSource = LocalSource()
     val repository = MusicRepository(
         local = localSource,
@@ -124,11 +141,40 @@ class AppContainer private constructor(context: Context) {
         saavn = SaavnSource(settings),
         settings = settings,
     )
-    val controller = PlayerController(context, settings)
-    val cacheManager = com.sonora.audio.data.CacheManager(context, store, settings)
-    val routeMonitor = com.sonora.audio.player.AudioRouteMonitor(context, settings, store)
+    val controller = PlayerController(appContext, settings)
+    val cacheManager = com.sonora.audio.data.CacheManager(appContext, store, settings)
+    val routeMonitor = com.sonora.audio.player.AudioRouteMonitor(appContext, settings, store)
+
+    private val savedPayloadUris = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val persistMutex = kotlinx.coroutines.sync.Mutex()
+    @Volatile var onUiRefresh: (() -> Unit)? = null
+
+    fun persistQueue() {
+        val q = controller.queue.value
+        val idx = controller.currentIndex.value
+        val pos = controller.currentPositionMs()
+        val explicitClear = q.isEmpty() && controller.consumeQueueCleared()
+        appScope.launch(Dispatchers.IO) {
+            persistMutex.withLock {
+                if (q.isEmpty()) {
+                    if (explicitClear) {
+                        store.clearQueue()
+                        savedPayloadUris.clear()
+                    }
+                    return@withLock
+                }
+                store.saveQueue(SonoraLogic.serializeQueue(q.map { it.id }, idx, pos))
+                val toSave = q.filter { savedPayloadUris[it.id] != it.mediaUri }
+                if (toSave.isNotEmpty()) {
+                    store.saveTrackPayloads(toSave)
+                    toSave.forEach { savedPayloadUris[it.id] = it.mediaUri }
+                }
+            }
+        }
+    }
 
     init {
+        com.sonora.audio.player.DspRuntime.loadFrom(settings)
         // Downloaded tracks play from their local file (Phase 7).
         controller.cachedUriFor = { track -> cacheManager.cachedUri(track) }
         // v1.1.9 (AUDIT P1-1): the controller re-resolves stale
@@ -141,6 +187,44 @@ class AppContainer private constructor(context: Context) {
         com.sonora.audio.data.DtoMappers.dataSaver = settings.dataSaver
         controller.trackRefresher = { track -> repository.refreshStreamTrack(track) }
         controller.trackForceRefresher = { track -> repository.refreshStreamTrack(track, force = true) }
+        controller.onTrackStarted = { track ->
+            // v1.1.9 (AUDIT P1-8): history writes leave the main thread.
+            appScope.launch(Dispatchers.IO) { store.recordPlay(track) }
+            persistQueue()
+            // ReplayGain tags for the DSP chain (local files only).
+            appScope.launch {
+                val rg = withContext(Dispatchers.IO) {
+                    com.sonora.audio.data.TagReader.readReplayGain(appContext, track)
+                }
+                com.sonora.audio.player.DspRuntime.currentReplayGain = rg
+                com.sonora.audio.data.DiagLog.log(
+                    "playback",
+                    "Now playing ${track.title} (${track.sourceType})" +
+                        (rg?.let { " RG track ${it.trackGainDb} dB" } ?: ""),
+                )
+            }
+            onUiRefresh?.invoke()
+        }
+        controller.onQueueChanged = { persistQueue() }
+        // v1.1.31: autoplay similar — at true queue end, append
+        // trending songs and continue (Settings toggle, default ON).
+        controller.onQueueEnded = {
+            appScope.launch {
+                val trending = runCatching {
+                    repository.trendingCarousel(SourceTypes.SAAVN)
+                }.getOrNull().orEmpty()
+                val existing = controller.queue.value.map { it.id }.toSet()
+                val fresh = trending.filter { it.id !in existing }.take(20)
+                if (fresh.isNotEmpty()) {
+                    controller.addAllToQueue(fresh)
+                    controller.setContextLabel("Autoplay · Trending")
+                    controller.next()
+                    com.sonora.audio.data.DiagLog.log(
+                        "player", "autoplay similar: appended ${fresh.size} trending songs",
+                    )
+                }
+            }
+        }
     }
 
     companion object {
@@ -167,10 +251,23 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        if (isFinishing) {
-            AppContainer.get(this).controller.release()
+        val container = AppContainer.get(this)
+        if (isFinishing && !container.controller.hasActivePlayback()) {
+            container.controller.release()
+            container.routeMonitor.stop()
         }
         super.onDestroy()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_BACKGROUND ||
+            level == TRIM_MEMORY_RUNNING_LOW ||
+            level == TRIM_MEMORY_RUNNING_CRITICAL
+        ) {
+            com.sonora.audio.ui.ArtworkCache.clear()
+        }
     }
 }
 
@@ -263,58 +360,17 @@ private fun MainActivity.SonoraRoot(container: AppContainer) {
         }
     }
 
-    // v1.1.9 (AUDIT P1-8): payload URIs already persisted this
-    // session — a persist pass only writes payloads that changed.
     var searchTrendingJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-    val savedPayloadUris = remember { java.util.concurrent.ConcurrentHashMap<String, String>() }
-    val persistMutex = remember { kotlinx.coroutines.sync.Mutex() }
-
-    // Queue persistence: save on track change / queue change, plus a
-    // throttled position save every 5s while the app is alive (spec).
-    // v1.1.9 (AUDIT P1-2/P1-8): the SQLite work runs on IO, never on
-    // the UI thread; an empty queue deletes the save ONLY when the
-    // controller reports an explicit user clear — a transient empty
-    // queue leaves the save untouched.
-    fun persistQueue() {
-        val q = controller.queue.value
-        val idx = controller.currentIndex.value
-        val pos = controller.currentPositionMs()
-        val explicitClear = q.isEmpty() && controller.consumeQueueCleared()
-        scope.launch(Dispatchers.IO) {
-            persistMutex.withLock {
-                if (q.isEmpty()) {
-                    if (explicitClear) {
-                        store.clearQueue()
-                        savedPayloadUris.clear()
-                    }
-                    return@withLock
-                }
-                store.saveQueue(SonoraLogic.serializeQueue(q.map { it.id }, idx, pos))
-                val toSave = q.filter { savedPayloadUris[it.id] != it.mediaUri }
-                if (toSave.isNotEmpty()) {
-                    store.saveTrackPayloads(toSave)
-                    toSave.forEach { savedPayloadUris[it.id] = it.mediaUri }
-                }
-            }
-        }
-    }
 
     LaunchedEffect(Unit) {
+        val appFilesDir = this@SonoraRoot.applicationContext.filesDir
         // v1.1.9 (AUDIT P2-8): an interrupted download leaves a
         // DOWNLOADING record + a .part file behind; reconcile both
         // once at startup.
-        scope.launch(Dispatchers.IO) { container.cacheManager.reconcileStaleDownloads() }
-        // v1.1.17: karaoke was REMOVED (the benchmark verdict:
-        // 30-second separation is impossible on this hardware
-        // class; the user's standing rule ordered removal).
-        // Reclaim the app-private karaoke directory left behind
-        // by v1.1.14–v1.1.16 — downloaded model, prepared songs,
-        // partials and work dirs. One-time by construction: no
-        // code recreates the directory, so after this delete it
-        // never exists again. Silent; the Diagnostics line is
-        // the only trace.
-        scope.launch(Dispatchers.IO) {
-            val dir = java.io.File(this@SonoraRoot.filesDir, "karaoke")
+        container.appScope.launch(Dispatchers.IO) { container.cacheManager.reconcileStaleDownloads() }
+        // v1.1.17: karaoke was REMOVED — reclaim any leftover karaoke dir once on IO.
+        container.appScope.launch(Dispatchers.IO) {
+            val dir = java.io.File(appFilesDir, "karaoke")
             if (dir.exists()) {
                 val bytes = dir.walkBottomUp().filter { it.isFile }.sumOf { it.length() }
                 if (dir.deleteRecursively()) {
@@ -325,59 +381,15 @@ private fun MainActivity.SonoraRoot(container: AppContainer) {
                 }
             }
         }
-        // Phase 6: restore persisted DSP state and start route watching.
-        container.cacheManager.onChanged = { bump() }
-        com.sonora.audio.player.DspRuntime.loadFrom(settings)
         container.routeMonitor.start()
         com.sonora.audio.data.DiagLog.log("app", "Sonora Pro ${BuildConstants.VERSION_NAME} started")
-        controller.onTrackStarted = { track ->
-            // v1.1.9 (AUDIT P1-8): history writes leave the main thread.
-            scope.launch(Dispatchers.IO) { store.recordPlay(track) }
-            persistQueue()
-            // ReplayGain tags for the DSP chain (local files only).
-            scope.launch {
-                val rg = withContext(Dispatchers.IO) {
-                    com.sonora.audio.data.TagReader.readReplayGain(this@SonoraRoot, track)
-                }
-                com.sonora.audio.player.DspRuntime.currentReplayGain = rg
-                com.sonora.audio.data.DiagLog.log(
-                    "playback",
-                    "Now playing ${track.title} (${track.sourceType})" +
-                        (rg?.let { " RG track ${it.trackGainDb} dB" } ?: ""),
-                )
-            }
-            bump()
-        }
-        controller.onQueueChanged = { persistQueue() }
-        // v1.1.31: autoplay similar — at true queue end, append
-        // trending songs and continue (Settings toggle, default ON).
-        controller.onQueueEnded = {
-            scope.launch {
-                val trending = runCatching {
-                    container.repository.trendingCarousel(SourceTypes.SAAVN)
-                }.getOrNull().orEmpty()
-                val existing = controller.queue.value.map { it.id }.toSet()
-                val fresh = trending.filter { it.id !in existing }.take(20)
-                if (fresh.isNotEmpty()) {
-                    fresh.forEach { controller.addToQueue(it) }
-                    controller.setContextLabel("Autoplay · Trending")
-                    controller.next()
-                    com.sonora.audio.data.DiagLog.log(
-                        "player", "autoplay similar: appended ${fresh.size} trending songs",
-                    )
-                }
-            }
-        }
-        controller.onConnected = {
-            controller.flushPending()
-        }
         controller.connect()
         scope.launch {
             controller.messages.collect { msg -> snackbar.showSnackbar(msg) }
         }
         while (true) {
             delay(5_000)
-            if (controller.isPlaying.value) persistQueue()
+            if (controller.isPlaying.value) container.persistQueue()
         }
     }
 
@@ -426,9 +438,12 @@ private fun MainActivity.SonoraRoot(container: AppContainer) {
     }
 
     DisposableEffect(Unit) {
+        container.cacheManager.onChanged = { bump() }
+        container.onUiRefresh = { bump() }
+        controller.onConnected = { controller.flushPending() }
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_PAUSE -> persistQueue()
+                Lifecycle.Event.ON_PAUSE -> container.persistQueue()
                 // v1.1.9 (AUDIT P0-1 fix shape 3): returning to the
                 // app validates the session — a controller that died
                 // while backgrounded is rebuilt here, not discovered
@@ -442,7 +457,12 @@ private fun MainActivity.SonoraRoot(container: AppContainer) {
             }
         }
         lifecycle.addObserver(observer)
-        onDispose { lifecycle.removeObserver(observer) }
+        onDispose {
+            lifecycle.removeObserver(observer)
+            container.cacheManager.onChanged = null
+            container.onUiRefresh = null
+            controller.onConnected = null
+        }
     }
 
     LaunchedEffect(permissionGranted) { if (permissionGranted && allTracks.isEmpty()) scan() }
@@ -450,7 +470,7 @@ private fun MainActivity.SonoraRoot(container: AppContainer) {
     var accent by remember { mutableStateOf(settings.accentName) }
     var textSizeMode by remember { mutableStateOf(settings.textSizeMode) }
     var fontFamilyMode by remember { mutableStateOf(settings.fontFamilyMode) }
-    LaunchedEffect(version) {
+    fun syncUiTokens() {
         So.showFormatBadges = settings.showFormatBadges
         So.motionMode = settings.motionMode
         So.compactLists = settings.compactLists
@@ -471,9 +491,18 @@ private fun MainActivity.SonoraRoot(container: AppContainer) {
         So.showPlayerActionLabels = settings.showPlayerActionLabels
         So.artworkSwipeEnabled = settings.artworkSwipeEnabled
         So.showMiniPlayerArtwork = settings.showMiniPlayerArtwork
+        So.glassStyle = settings.glassStyle
+        So.glassOpacity = settings.glassOpacity
+        So.ambientGlow = settings.ambientGlowEnabled
+        So.navBarStyle = settings.navBarStyle
+        So.cardCornerStyle = settings.cardCornerStyle
+        So.nowPlayingBackdrop = settings.nowPlayingBackdrop
+        So.hapticsEnabled = settings.hapticsEnabled
         textSizeMode = settings.textSizeMode
         fontFamilyMode = settings.fontFamilyMode
     }
+    remember(Unit) { syncUiTokens(); true }
+    LaunchedEffect(version) { syncUiTokens() }
     val playingNow by controller.isPlaying.collectAsState()
     LaunchedEffect(version, playingNow) {
         if (settings.keepScreenOnWhilePlaying && playingNow) {
@@ -817,9 +846,33 @@ private fun MainActivity.SonoraRoot(container: AppContainer) {
                 // v1.1.13: detail opens PUSH onto the current tab's
                 // ONE unified stack — on top of whatever internal
                 // page opened them, so Back returns into that page.
-                onAlbum = { album -> pushPage(SonoraLogic.NavPage.Album(album)) },
-                onArtist = { artist -> pushPage(SonoraLogic.NavPage.Artist(artist)) },
-                onPlaylist = { id -> pushPage(SonoraLogic.NavPage.Playlist(id)) },
+                onAlbum = { album ->
+                    showNowPlaying = false
+                    showEqualizer = false
+                    showHearingTest = false
+                    showQueue = false
+                    optionsTrack = null
+                    audioInfoTrack = null
+                    pushPage(SonoraLogic.NavPage.Album(album))
+                },
+                onArtist = { artist ->
+                    showNowPlaying = false
+                    showEqualizer = false
+                    showHearingTest = false
+                    showQueue = false
+                    optionsTrack = null
+                    audioInfoTrack = null
+                    pushPage(SonoraLogic.NavPage.Artist(artist))
+                },
+                onPlaylist = { id ->
+                    showNowPlaying = false
+                    showEqualizer = false
+                    showHearingTest = false
+                    showQueue = false
+                    optionsTrack = null
+                    audioInfoTrack = null
+                    pushPage(SonoraLogic.NavPage.Playlist(id))
+                },
                 onChanged = { bump() },
                 onScan = { scan() },
             )
@@ -831,14 +884,14 @@ private fun MainActivity.SonoraRoot(container: AppContainer) {
         // later, so they win the dispatcher) take the press; a back
         // press can therefore never pop a sheet AND the screen
         // under it, or fall through to closing the app.
-        val anySheetOpen = optionsTrack != null || showQueue
+        val anySheetOpen = optionsTrack != null || showQueue || audioInfoTrack != null
         // v1.1.18: Back from the hearing test returns to the EQ page
         // (this handler is composed first, so it wins over the EQ one).
         BackHandler(enabled = showHearingTest && !anySheetOpen) { showHearingTest = false }
         BackHandler(enabled = showEqualizer && !showHearingTest && !anySheetOpen) {
             showEqualizer = false
         }
-        BackHandler(enabled = showNowPlaying && !showEqualizer && !anySheetOpen) {
+        BackHandler(enabled = showNowPlaying && !showEqualizer && !showHearingTest && !anySheetOpen) {
             showNowPlaying = false
         }
         // v1.1.13: Back pops exactly ONE level of the current
@@ -850,10 +903,10 @@ private fun MainActivity.SonoraRoot(container: AppContainer) {
         // detail layer is not covering) takes it and pops the same
         // stack through onClosePage. Either way exactly one handler
         // ever sees a given press, and it pops exactly one level.
-        BackHandler(enabled = !showNowPlaying && !anySheetOpen && topDetail != null) {
+        BackHandler(enabled = !showNowPlaying && !showEqualizer && !showHearingTest && !anySheetOpen && topDetail != null) {
             popPage()
         }
-        BackHandler(enabled = !showNowPlaying && !anySheetOpen && topPage == null &&
+        BackHandler(enabled = !showNowPlaying && !showEqualizer && !showHearingTest && !anySheetOpen && topPage == null &&
             tab != SonoraLogic.TAB_HOME) {
             // At another tab's root (its stack empty): Back switches
             // to Home — a switch, not a reset: a chain left open on
@@ -879,30 +932,17 @@ private fun MainActivity.SonoraRoot(container: AppContainer) {
         }
         val motion = SonoraLogic.motionDurations(settings.motionMode, systemAnimationsOn)
         val animationsOn = motion.enterMs > 0
+        val proHaptic = com.sonora.audio.ui.rememberProHaptic()
 
-        // v1.1.4: root screen changes (main ⇄ player ⇄ EQ) fade and
-        // rise slightly instead of hard-cutting.
-        // v1.1.10 (navigation-integrity audit): THE one mechanism —
-        // the Scaffold wraps EVERY root screen, EQ and Now Playing
-        // included. They used to replace the whole window (bottom
-        // bar and all), making them Back/collapse-only exits and
-        // swallowing the nav bar. Now the bar is present on every
-        // full page, and every nav tap routes through onNavTap,
-        // which also collapses the player/EQ back to the tab root.
-        // Player/EQ insets come from the Scaffold's padding like
-        // every other page — their v1.1.9 sonoraSafeArea() wrapper
-        // is removed (it would double-pad inside the Scaffold); the
-        // themed background still paints first, so only colour sits
-        // behind the system bars. The MiniPlayer hides while the
-        // player or EQ is up (the player IS the now-playing surface).
         val rootScreen = when {
             showHearingTest -> "hearing"
             showEqualizer -> "eq"
             showNowPlaying -> "player"
             else -> "main"
         }
+        AmbientGlowBackdrop(Modifier.fillMaxSize()) {
         Scaffold(
-            containerColor = So.Background,
+            containerColor = Color.Transparent,
             snackbarHost = { SnackbarHost(snackbar) },
             bottomBar = {
                 Column {
@@ -914,40 +954,91 @@ private fun MainActivity.SonoraRoot(container: AppContainer) {
                     // SonoraLogic.visibleTabs) with logical ids, and
                     // EVERY item routes through the central onNavTap
                     // reset handler.
-                    NavigationBar(containerColor = So.Surface) {
+                    val navItemColors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = So.Accent,
+                        selectedTextColor = So.Accent,
+                        indicatorColor = So.Accent.copy(alpha = 0.16f),
+                        unselectedIconColor = So.Muted,
+                        unselectedTextColor = So.Muted,
+                    )
+                    val navItems: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {
                         SonoraLogic.visibleTabs(localSourceOn).forEach { id ->
                             when (id) {
                                 SonoraLogic.TAB_HOME -> NavigationBarItem(
                                     selected = tab == id,
-                                    onClick = { onNavTap(id) },
+                                    onClick = {
+                                        proHaptic(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                                        onNavTap(id)
+                                    },
                                     icon = { Icon(Icons.Filled.Home, contentDescription = "Home") },
-                                    label = { if (So.showBottomLabels) Text("Home") },
+                                    label = if (So.showBottomLabels) ({ Text("Home") }) else null,
+                                    colors = navItemColors,
                                 )
                                 SonoraLogic.TAB_SEARCH -> NavigationBarItem(
                                     selected = tab == id,
-                                    onClick = { onNavTap(id) },
+                                    onClick = {
+                                        proHaptic(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                                        onNavTap(id)
+                                    },
                                     icon = { Icon(Icons.Filled.Search, contentDescription = "Search") },
-                                    label = { if (So.showBottomLabels) Text("Search") },
+                                    label = if (So.showBottomLabels) ({ Text("Search") }) else null,
+                                    colors = navItemColors,
                                 )
                                 SonoraLogic.TAB_LIBRARY -> NavigationBarItem(
                                     selected = tab == id,
-                                    onClick = { onNavTap(id) },
+                                    onClick = {
+                                        proHaptic(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                                        onNavTap(id)
+                                    },
                                     icon = { Icon(Icons.Filled.List, contentDescription = "Library") },
-                                    label = { if (So.showBottomLabels) Text("Library") },
+                                    label = if (So.showBottomLabels) ({ Text("Library") }) else null,
+                                    colors = navItemColors,
                                 )
                                 else -> NavigationBarItem(
                                     selected = tab == id,
-                                    onClick = { onNavTap(id) },
+                                    onClick = {
+                                        proHaptic(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                                        onNavTap(id)
+                                    },
                                     icon = { Icon(Icons.Filled.Settings, contentDescription = "Settings") },
-                                    label = { if (So.showBottomLabels) Text("Settings") },
+                                    label = if (So.showBottomLabels) ({ Text("Settings") }) else null,
+                                    colors = navItemColors,
                                 )
                             }
+                        }
+                    }
+                    if (So.navBarStyle == "pill") {
+                        GlassSurface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .windowInsetsPadding(WindowInsets.navigationBars)
+                                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(26.dp),
+                            strong = true,
+                        ) {
+                            NavigationBar(
+                                windowInsets = WindowInsets(0, 0, 0, 0),
+                                containerColor = Color.Transparent,
+                            ) { navItems() }
+                        }
+                    } else {
+                        GlassSurface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+                            strong = true,
+                        ) {
+                            NavigationBar(containerColor = Color.Transparent) { navItems() }
                         }
                     }
                 }
             },
         ) { padding ->
-            Box(Modifier.padding(padding)) {
+            Box(
+                Modifier
+                    .padding(padding)
+                    .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)),
+            ) {
         androidx.compose.animation.AnimatedContent(
             targetState = rootScreen,
             transitionSpec = {
@@ -984,9 +1075,7 @@ private fun MainActivity.SonoraRoot(container: AppContainer) {
             label = "rootScreen",
         ) { screen ->
             when (screen) {
-                "hearing" -> Box(
-                    Modifier.fillMaxSize().background(So.Background),
-                ) {
+                "hearing" -> AmbientGlowBackdrop(Modifier.fillMaxSize()) {
                     com.sonora.audio.ui.HearingTestScreen(
                         ui = ui,
                         onBack = { showHearingTest = false },
@@ -1047,6 +1136,8 @@ private fun MainActivity.SonoraRoot(container: AppContainer) {
                         },
                         label = "navStack",
                     ) { page ->
+                        if (page is SonoraLogic.NavPage.Album || page is SonoraLogic.NavPage.Artist || page is SonoraLogic.NavPage.Playlist) {
+                            AmbientGlowBackdrop(Modifier.fillMaxSize()) {
                         when (page) {
                             is SonoraLogic.NavPage.Album -> {
                                 val album = page.album
@@ -1152,6 +1243,11 @@ private fun MainActivity.SonoraRoot(container: AppContainer) {
                                     )
                                 }
                             }
+                            else -> Unit
+                        }
+                            }
+                        } else {
+                        when (page) {
                             // Internal entries (browse, category,
                             // mood, trending, local search) never
                             // reach this layer — targetState is
@@ -1172,6 +1268,7 @@ private fun MainActivity.SonoraRoot(container: AppContainer) {
                                 // receive the retained feed holders —
                                 // their data survives this
                                 // AnimatedContent recreating them.
+                                val tabStateHolder = rememberSaveableStateHolder()
                                 androidx.compose.animation.AnimatedContent(
                                     targetState = tab,
                                     transitionSpec = {
@@ -1189,7 +1286,8 @@ private fun MainActivity.SonoraRoot(container: AppContainer) {
                                     },
                                     label = "tabTransition",
                                 ) { currentTab ->
-                                    Box(Modifier.fillMaxSize().background(So.Background)) {
+                                    tabStateHolder.SaveableStateProvider(key = currentTab) {
+                                    Box(Modifier.fillMaxSize()) {
                                     when (currentTab) {
                                         SonoraLogic.TAB_HOME -> HomeScreen(
                                             ui = ui,
@@ -1219,6 +1317,7 @@ private fun MainActivity.SonoraRoot(container: AppContainer) {
                                                 themeMode = settings.themeMode
                                                 pureBlack = settings.pureBlack
                                                 accent = settings.accentName
+                                                syncUiTokens()
                                                 bump()
                                             },
                                             onLibraryChanged = {
@@ -1233,6 +1332,7 @@ private fun MainActivity.SonoraRoot(container: AppContainer) {
                                         )
                                     }
                                     }
+                                    }
                                 }
                             }
                         }
@@ -1242,13 +1342,16 @@ private fun MainActivity.SonoraRoot(container: AppContainer) {
                 }
             }
         }
+        }
+        }
 
         // Sheet-level back handlers (v1.1.4): composed after the
         // screen handlers above, so the dispatcher reaches them
         // first — one press dismisses only the topmost sheet and
-        // nothing underneath it. Priority: options > queue.
-        BackHandler(enabled = showQueue && optionsTrack == null) { showQueue = false }
-        BackHandler(enabled = optionsTrack != null) { optionsTrack = null }
+        // nothing underneath it. Priority: audioInfo > options > queue.
+        BackHandler(enabled = showQueue && optionsTrack == null && audioInfoTrack == null) { showQueue = false }
+        BackHandler(enabled = optionsTrack != null && audioInfoTrack == null) { optionsTrack = null }
+        BackHandler(enabled = audioInfoTrack != null) { audioInfoTrack = null }
 
         optionsTrack?.let { track ->
             TrackOptionsSheet(
@@ -1266,7 +1369,9 @@ private fun MainActivity.SonoraRoot(container: AppContainer) {
                 mutableStateOf<com.sonora.audio.data.AudioFormatInfo?>(null)
             }
             LaunchedEffect(track.id) {
-                var loaded = withContext(Dispatchers.IO) { MediaStoreScanner.audioInfo(this@SonoraRoot, track) }
+                var loaded = withContext(Dispatchers.IO) {
+                    MediaStoreScanner.audioInfo(this@SonoraRoot.applicationContext, track)
+                }
                 // v1.1.3: for the currently-playing stream, fill rate /
                 // channels / bitrate from the player's real Format —
                 // catalog payloads often lack them (e.g. Saavn AAC).

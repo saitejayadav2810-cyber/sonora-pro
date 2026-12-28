@@ -155,9 +155,15 @@ object SonoraLogic {
         if (parts.size < 4) return null
         val index = parts[1].toIntOrNull() ?: return null
         val pos = parts[2].toLongOrNull() ?: return null
-        val ids = if (parts[3].isBlank()) emptyList()
-        else parts[3].split(",").map { java.net.URLDecoder.decode(it, "UTF-8") }
-        return RestoredQueue(ids, index.coerceIn(0, maxOf(0, ids.size - 1)), pos)
+        val ids = try {
+            if (parts[3].isBlank()) emptyList()
+            else parts[3].split(",").mapNotNull {
+                java.net.URLDecoder.decode(it, "UTF-8").takeIf { id -> id.isNotBlank() }
+            }
+        } catch (_: Throwable) {
+            return null
+        }
+        return RestoredQueue(ids, index.coerceIn(0, maxOf(0, ids.size - 1)), pos.coerceAtLeast(0L))
     }
 
     // ---------- v1.1.9: restore index remapping (AUDIT P1-3) ----------
@@ -361,8 +367,18 @@ object SonoraLogic {
             .firstOrNull()
 
     fun archiveStreamUrl(identifier: String, fileName: String): String {
-        val enc = fileName.split("/").joinToString("/") { URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
-        return "https://archive.org/download/$identifier/$enc"
+        val cleanId = identifier.trim()
+        if (cleanId.isEmpty() || cleanId == "." || cleanId == ".." || cleanId.contains('/') || cleanId.contains('\\')) {
+            return ""
+        }
+        val rawSegments = fileName.replace('\\', '/').trimStart('/').split('/')
+        if (rawSegments.any { it == ".." || it == "." }) return ""
+        val enc = rawSegments
+            .filter { it.isNotEmpty() }
+            .joinToString("/") { URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
+        if (enc.isEmpty()) return ""
+        val encId = URLEncoder.encode(cleanId, "UTF-8").replace("+", "%20")
+        return "https://archive.org/download/$encId/$enc"
     }
 
     // ---------- Phase 5: Audius host failover ----------
@@ -382,7 +398,7 @@ object SonoraLogic {
     }
 
     /** A host result is a failover trigger on timeout (-1) or any 5xx. */
-    fun isFailoverStatus(httpCode: Int): Boolean = httpCode == -1 || httpCode in 500..599
+    fun isFailoverStatus(httpCode: Int): Boolean = httpCode == -1 || httpCode == 429 || httpCode in 500..599
 
     // ---------- Phase 5: Jamendo key handling ----------
 
@@ -400,12 +416,12 @@ object SonoraLogic {
 
     // ---------- v1.1.1: Archive query building + album mapping helpers ----------
 
-    /** Words of a user query, stripped of Lucene operator characters. */
+    /** Words of a user query, stripped of Lucene operator characters and standalone boolean tokens. */
     fun queryWords(query: String): List<String> {
         val ops = setOf('+', '-', '&', '|', '!', '(', ')', '{', '}', '^', '"', '~', '*', '?', ':', '\\', '/', '[', ']')
-        return query.trim().split(Regex("\\s+"))
+        return query.trim().split(Rx.MULTI_SPACE)
             .map { w -> w.filter { ch -> ch !in ops } }
-            .filter { it.isNotBlank() }
+            .filter { it.isNotBlank() && it !in Rx.LUCENE_BOOL_OPS }
     }
 
     /** Title-field query: matches items whose Archive title carries the words (movie OSTs live here). */
@@ -468,9 +484,12 @@ object SonoraLogic {
         return listOf(lastWorking) + mirrors.filter { it != lastWorking }
     }
 
-    /** A Saavn response counts as usable only when success=true and the body is non-blank. */
-    fun saavnResponseUsable(httpCode: Int, body: String?): Boolean =
-        httpCode in 200..299 && !body.isNullOrBlank() && body.contains("\"success\":true")
+    /** A Saavn response counts as usable only when success=true in a JSON object body. */
+    fun saavnResponseUsable(httpCode: Int, body: String?): Boolean {
+        if (httpCode !in 200..299 || body.isNullOrBlank()) return false
+        val trimmed = body.trimStart()
+        return trimmed.startsWith("{") && Rx.SAAVN_SUCCESS.containsMatchIn(trimmed)
+    }
 
     // ---------- v1.1.3: FLAC STREAMINFO (true sample rate / bit depth) ----------
 
@@ -644,7 +663,7 @@ object SonoraLogic {
     fun normalizeSongTitle(raw: String): String {
         var t = raw.lowercase()
         val markers = sortedSetOf<String>()
-        t = Regex("[\\(\\[]([^\\(\\)\\[\\]]*)[\\)\\]]").replace(t) { m ->
+        t = Rx.PAREN_BRACKET_CAPTURE.replace(t) { m ->
             val inner = m.groupValues[1]
             VERSION_WORDS.filter { inner.contains(it) }.forEach { markers += it }
             " "
@@ -659,9 +678,8 @@ object SonoraLogic {
                 else -> kept.append(" - ").append(seg) // unsure — keep it
             }
         }
-        val base = kept.toString()
-            .replace(Regex("[^a-z0-9 ]"), " ")
-            .replace(Regex("\\s+"), " ").trim()
+        val base = Rx.NON_ALNUM_SPACE.replace(kept.toString(), " ")
+            .let { Rx.MULTI_SPACE.replace(it, " ") }.trim()
         return (listOf(base) + markers.map { "#$it" })
             .filter { it.isNotBlank() }.joinToString(" ")
     }
@@ -670,83 +688,67 @@ object SonoraLogic {
     fun normalizeArtist(raw: String): String {
         val first = raw.split(",", "&", " feat", " ft.", " ft ")
             .firstOrNull().orEmpty()
-        return first.lowercase()
-            .replace(Regex("[^a-z0-9 ]"), " ")
-            .replace(Regex("\\s+"), " ").trim()
+        return Rx.NON_ALNUM_SPACE.replace(first.lowercase(), " ")
+            .let { Rx.MULTI_SPACE.replace(it, " ") }.trim()
     }
 
     fun songDedupeKey(title: String, artist: String): String =
         normalizeSongTitle(title) + "|" + normalizeArtist(artist)
 
     // ---------- v1.1.34: strong song fingerprint dedupe ----------
-    //
-    // User report 24 Dec 2026: "same songs with diff pic, title, or
-    // details are coming". Title+artist keying missed copies whose
-    // title carries a movie suffix, feat. credit, version tag or
-    // slightly different wording, and whose artist order/details
-    // differ. Fingerprint rules (conservative):
-    //  - Base title: hard-normalised (lowercase, punctuation and
-    //    parenthetical/bracket parts stripped, feat/ft cut,
-    //    "from <movie>" tail cut, version words removed from the
-    //    base but remembered as markers).
-    //  - Same base title + duration within 3 s (or unknown) =
-    //    duplicate, whatever the picture/artist details say.
-    //  - Same base title + duration 3-5 s apart = duplicate only
-    //    with artist overlap.
-    //  - Similar title (token Jaccard >= 0.8 or edit similarity
-    //    >= 0.85) + artist overlap + duration within 3 s/unknown
-    //    = duplicate.
-    //  - Duration > 5 s apart AND no artist overlap = genuinely
-    //    different, keep both. Remix/version with clearly
-    //    different duration (> 3 s) and different markers = keep.
-    // Best copy wins the slot (position of first occurrence kept):
-    // artwork present, newer year, higher bitrate, album key.
 
     /** Hard-normalised base title for fingerprint comparison. */
     fun fingerprintTitle(raw: String): String {
         var t = raw.lowercase()
-        t = t.split(Regex("\\b(feat\\.?|ft\\.?|featuring)\\b")).firstOrNull().orEmpty()
+        t = t.split(Rx.FEAT_SPLIT).firstOrNull().orEmpty()
         // Cut "from <movie>" tails in any bracket/dash form.
-        t = t.replace(Regex("[\\(\\[][^\\(\\)\\[\\]]*[\\)\\]]"), " ")
+        t = Rx.PAREN_BRACKET_ANY.replace(t, " ")
         val fromIdx = t.indexOf(" from ")
         if (fromIdx > 0) t = t.substring(0, fromIdx)
         t = t.split(" - ").firstOrNull().orEmpty()
-        var base = t.replace(Regex("[^a-z0-9 ]"), " ")
-            .replace(Regex("\\s+"), " ").trim()
+        var base = Rx.NON_ALNUM_SPACE.replace(t, " ")
+            .let { Rx.MULTI_SPACE.replace(it, " ") }.trim()
         // Version words leave the base (markers tracked separately).
-        for (w in VERSION_WORDS) {
-            base = base.replace(Regex("\\b" + Regex.escape(w) + "\\b"), " ")
+        for (rx in Rx.VERSION_WORDS_RX.values) {
+            base = rx.replace(base, " ")
         }
-        return base.replace(Regex("\\s+"), " ").trim()
+        return Rx.MULTI_SPACE.replace(base, " ").trim()
     }
 
     /** Version markers present in a title (remix, reprise, ...). */
     fun versionMarkers(raw: String): Set<String> {
         val t = raw.lowercase()
-        return VERSION_WORDS.filter { w ->
-            Regex("\\b" + Regex.escape(w) + "\\b").containsMatchIn(t)
+        return Rx.VERSION_WORDS_RX.entries.mapNotNull { (w, rx) ->
+            if (rx.containsMatchIn(t)) w else null
         }.toSet()
     }
 
     /** All billed artist name tokens, order-free. */
     fun artistTokens(raw: String): Set<String> =
-        raw.lowercase()
-            .replace(Regex("\\b(feat\\.?|ft\\.?|featuring)\\b"), ",")
+        Rx.FEAT_SPLIT.replace(raw.lowercase(), ",")
             .split(",", "&", " and ", " x ")
             .flatMap { part ->
-                part.replace(Regex("[^a-z0-9 ]"), " ")
-                    .split(" ").filter { it.length > 1 }
+                Rx.NON_ALNUM_SPACE.replace(part, " ")
+                    .split(' ').filter { it.length > 1 }
             }
             .toSet()
 
     /** Token Jaccard similarity of two normalised titles (0..1). */
     fun titleTokenSimilarity(a: String, b: String): Float {
-        val ta = a.split(" ").filter { it.isNotBlank() }.toSet()
-        val tb = b.split(" ").filter { it.isNotBlank() }.toSet()
+        val ta = a.split(' ').filter { it.isNotBlank() }.toSet()
+        val tb = b.split(' ').filter { it.isNotBlank() }.toSet()
+        return tokenJaccard(ta, tb)
+    }
+
+    private fun tokenJaccard(ta: Set<String>, tb: Set<String>): Float {
         if (ta.isEmpty() || tb.isEmpty()) return 0f
-        val inter = ta.intersect(tb).size.toFloat()
-        val union = ta.union(tb).size.toFloat()
-        return inter / union
+        var inter = 0
+        val (small, large) = if (ta.size <= tb.size) ta to tb else tb to ta
+        for (token in small) {
+            if (token in large) inter++
+        }
+        val union = ta.size + tb.size - inter
+        return if (union == 0) 0f else inter.toFloat() / union.toFloat()
     }
 
     /** Edit-distance similarity of two normalised titles (0..1). */
@@ -767,25 +769,41 @@ object SonoraLogic {
         return 1f - prev[b.length].toFloat() / maxLen
     }
 
-    /** True when [a] and [b] are the same song by fingerprint. */
-    fun isSameSongFingerprint(a: AudioTrack, b: AudioTrack): Boolean {
-        if (a.id == b.id) return true
-        val titleA = fingerprintTitle(a.title)
-        val titleB = fingerprintTitle(b.title)
+    private data class TrackFp(
+        val track: AudioTrack,
+        val baseTitle: String,
+        val titleTokens: Set<String>,
+        val artistTokens: Set<String>,
+        val versionMarkers: Set<String>,
+    )
+
+    private fun trackFp(t: AudioTrack): TrackFp {
+        val base = fingerprintTitle(t.title)
+        val tokens = if (base.isEmpty()) emptySet() else base.split(' ').filterTo(HashSet()) { it.isNotBlank() }
+        return TrackFp(
+            track = t,
+            baseTitle = base,
+            titleTokens = tokens,
+            artistTokens = artistTokens(t.artist),
+            versionMarkers = versionMarkers(t.title),
+        )
+    }
+
+    private fun isSameFingerprint(a: TrackFp, b: TrackFp): Boolean {
+        if (a.track.id == b.track.id) return true
+        val titleA = a.baseTitle
+        val titleB = b.baseTitle
         if (titleA.isBlank() || titleB.isBlank()) return false
-        val artistOverlap = artistTokens(a.artist)
-            .intersect(artistTokens(b.artist)).isNotEmpty()
-        val bothDurations = a.durationMs > 0 && b.durationMs > 0
-        val durationDiff = if (bothDurations) {
-            kotlin.math.abs(a.durationMs - b.durationMs)
-        } else 0L
+        val artistOverlap = a.artistTokens.any { it in b.artistTokens }
+        val durA = a.track.durationMs
+        val durB = b.track.durationMs
+        val bothDurations = durA > 0 && durB > 0
+        val durationDiff = if (bothDurations) kotlin.math.abs(durA - durB) else 0L
         // Genuinely different: far-apart duration, no artist link.
         if (bothDurations && durationDiff > 5_000L && !artistOverlap) return false
         // Distinct version (remix/reprise...) with clearly
         // different duration stays separate.
-        if (bothDurations && durationDiff > 3_000L &&
-            versionMarkers(a.title) != versionMarkers(b.title)
-        ) return false
+        if (bothDurations && durationDiff > 3_000L && a.versionMarkers != b.versionMarkers) return false
         if (titleA == titleB) {
             return when {
                 !bothDurations -> true
@@ -794,11 +812,15 @@ object SonoraLogic {
                 else -> false
             }
         }
-        val similar = titleTokenSimilarity(titleA, titleB) >= 0.8f ||
+        val similar = tokenJaccard(a.titleTokens, b.titleTokens) >= 0.8f ||
             titleEditSimilarity(titleA, titleB) >= 0.85f
         if (!similar || !artistOverlap) return false
         return !bothDurations || durationDiff <= 3_000L
     }
+
+    /** True when [a] and [b] are the same song by fingerprint. */
+    fun isSameSongFingerprint(a: AudioTrack, b: AudioTrack): Boolean =
+        isSameFingerprint(trackFp(a), trackFp(b))
 
     /** True when [a] and [b] are the same recording (fingerprint). */
     fun isSameSong(a: AudioTrack, b: AudioTrack): Boolean =
@@ -824,12 +846,18 @@ object SonoraLogic {
     /** Fingerprint dedupe preserving first-occurrence order. */
     fun dedupeSongs(tracks: List<AudioTrack>): List<AudioTrack> {
         if (tracks.size < 2) return tracks
-        val kept = ArrayList<AudioTrack>(tracks.size)
+        val kept = ArrayList<TrackFp>(tracks.size)
         for (t in tracks) {
-            val i = kept.indexOfFirst { isSameSongFingerprint(it, t) }
-            if (i < 0) kept += t else kept[i] = betterCopy(kept[i], t)
+            val fp = trackFp(t)
+            val i = kept.indexOfFirst { isSameFingerprint(it, fp) }
+            if (i < 0) {
+                kept += fp
+            } else {
+                val winner = betterCopy(kept[i].track, t)
+                if (winner !== kept[i].track) kept[i] = fp
+            }
         }
-        return kept
+        return kept.map { it.track }
     }
 
     /** appendUnique, upgraded to content level for merged feeds. */
@@ -838,20 +866,9 @@ object SonoraLogic {
         fresh: List<AudioTrack>,
     ): List<AudioTrack> = dedupeSongs(existing + fresh)
 
-    // ---------- v1.1.33: strong trending dedupe + new-song bias ----------
-    //
-    // User screenshot 16 Dec 2026: "Kevvu Keka" twice side by side
-    // in Telugu Trending with different artists, and the list full
-    // of old songs. dedupeSongs keys on title+artist, so the same
-    // title under another artist survived. Trending now dedupes on
-    // the normalised TITLE alone (parenthetical and feat. parts
-    // stripped, version markers kept), first occurrence wins.
-
     /** Title-only key for trending dedupe. */
     fun trendingTitleKey(title: String): String {
-        val noFeat = title.split(
-            Regex("(?i)\\b(feat\\.?|ft\\.?|featuring)\\b"),
-        ).firstOrNull().orEmpty()
+        val noFeat = title.split(Rx.FEAT_SPLIT_ICASE).firstOrNull().orEmpty()
         return normalizeSongTitle(noFeat)
     }
 
@@ -892,7 +909,7 @@ object SonoraLogic {
         // v1.1.34: strict freshness first — very old songs never
         // enter trending, rotation only shuffles fresh hits.
         val freshOnly = freshTrending(tracks, currentYear, fromChart)
-        val deduped = dedupeTrending(dedupeSongs(freshOnly))
+        val deduped = dedupeSongs(freshOnly)
         val rotated = if (deduped.size < 2) deduped
             else deduped.shuffled(kotlin.random.Random(seed))
         val biased = preferNewSongs(rotated, currentYear)
@@ -1389,9 +1406,13 @@ object SonoraLogic {
 
     /** Decode the html entities the catalog embeds in names. */
     fun decodeNameEntities(raw: String): String = raw
-        .replace("&quot;", "\"").replace("&#039;", "'")
-        .replace("&apos;", "'").replace("&amp;", "&")
-        .replace("&lt;", "<").replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#039;", "'")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
         .trim()
 
     /**
@@ -1401,22 +1422,16 @@ object SonoraLogic {
      */
     fun normalizeMovieName(raw: String): String {
         var s = decodeNameEntities(raw)
-        s = s.replace(
-            Regex("(?i)\\(original motion picture soundtrack\\)"), "",
-        )
-        s = s.replace(
-            Regex("(?i)[-–]\\s*original motion picture soundtrack\\s*$"), "",
-        )
-        for (lang in MOVIE_LANG_SUFFIXES) {
-            s = s.replace(Regex("(?i)[-–]\\s*$lang\\s*$"), "")
-            s = s.replace(Regex("(?i)\\($lang\\)\\s*$"), "")
-        }
+        s = Rx.OMPS_PAREN.replace(s, "")
+        s = Rx.OMPS_DASH.replace(s, "")
+        for (rx in Rx.MOVIE_LANG_DASH_RX) s = rx.replace(s, "")
+        for (rx in Rx.MOVIE_LANG_PAREN_RX) s = rx.replace(s, "")
         return s.trim().trim('-', '–', ' ', ',').trim()
     }
 
     /** Merge key: alphanumerics only, lowercased. Variants collide. */
     fun movieNameKey(name: String): String =
-        normalizeMovieName(name).lowercase().replace(Regex("[^a-z0-9]"), "")
+        Rx.NON_ALNUM.replace(normalizeMovieName(name).lowercase(), "")
 
     private val FROM_MOVIE_REGEX =
         Regex("""\(From\s+"([^"]+)"\)""", RegexOption.IGNORE_CASE)
@@ -1532,38 +1547,26 @@ object SonoraLogic {
             isPrivate: Boolean,
         ): MovieGroup {
             val unique = dedupeSongs(songs)
-            // v1.1.41 poster/year/count fix (user screenshot 27 Dec
-            // 2026): compilation albums ("Prema Kavithalu 2026
-            // Valentines Day Special") carry songs whose titles say
-            // (From "Peddi"), so the group is Peddi but the first
-            // track's artwork/seed/year are the COMPILATION's —
-            // Peddi, Devara Part 1 and Andhra King Taluka all showed
-            // the Prema Kavithalu poster, year 2026 and 20 songs
-            // (the compilation's size). Rank tracks by how directly
-            // their album belongs to this movie and take poster,
-            // seed and year only from trusted ranks; compilation
-            // artwork is never a movie poster (null -> placeholder).
-            fun rank(t: AudioTrack): Int {
-                if (isPrivate) return 0
-                val albumKey = movieNameKey(t.album)
-                return when {
-                    albumKey.isNotBlank() &&
-                        albumKey == movieNameKey(name) -> 0
-                    isCompilationAlbumName(t.album) -> 3
-                    albumKey == movieNameKey(songBaseTitle(t.title)) -> 2
-                    else -> 1
+            val targetKey = movieNameKey(name)
+            val withRank = unique.map { t ->
+                val r = if (isPrivate) 0 else {
+                    val aKey = movieNameKey(t.album)
+                    when {
+                        aKey.isNotBlank() && aKey == targetKey -> 0
+                        isCompilationAlbumName(t.album) -> 3
+                        aKey == movieNameKey(songBaseTitle(t.title)) -> 2
+                        else -> 1
+                    }
                 }
+                t to r
             }
-            val ranked = unique.sortedBy { rank(it) }
-            val trusted = ranked.filter { rank(it) < 3 }
-            val poster = trusted.firstOrNull { it.artworkUri != null }
-                ?.artworkUri
-            // Seed album drives count-raising and album detail, so
-            // only an album actually named for this movie may seed
-            // (private: the single's own album).
-            val seed = ranked.firstOrNull {
-                it.albumKey.isNotBlank() && (isPrivate || rank(it) == 0)
-            }?.albumKey.orEmpty()
+            val rankedPairs = withRank.sortedBy { it.second }
+            val ranked = rankedPairs.map { it.first }
+            val trusted = rankedPairs.filter { it.second < 3 }.map { it.first }
+            val poster = trusted.firstOrNull { it.artworkUri != null }?.artworkUri
+            val seed = rankedPairs.firstOrNull { (t, r) ->
+                t.albumKey.isNotBlank() && (isPrivate || r == 0)
+            }?.first?.albumKey.orEmpty()
             // Year: most common among trusted tracks (ties: oldest),
             // never the max — a 2026 compilation re-release must not
             // re-date a 2024 movie. Compilation-only groups: unknown.
@@ -1652,8 +1655,7 @@ object SonoraLogic {
     fun isRealMovieTitle(name: String): Boolean {
         val n = name.trim().lowercase()
         if (n.isBlank()) return false
-        if (Regex("^\\d{4}\\s*[-–].*(tollywood|bollywood|kollywood|hits|special)")
-                .containsMatchIn(n)) return false
+        if (Rx.CHART_SPAM_TITLE.containsMatchIn(n)) return false
         val reject = listOf(
             "jukebox", "best of", "chartbusters", "top 50", "top 100",
             "non stop", "nonstop", "mashup", "valentine special",
@@ -1861,26 +1863,31 @@ object SonoraLogic {
      * first and the MIME type second.
      */
     fun downloadFileName(title: String, mediaUri: String, mimeType: String?): String {
-        val base = title.trim()
-            .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
+        val base = Rx.FILE_INVALID_CHARS.replace(title.trim(), " ")
+            .let { Rx.MULTI_SPACE.replace(it, " ") }
+            .trim(' ', '.')
             .take(80)
+            .trimEnd(' ', '.')
             .ifBlank { "Sonora song" }
-        val uriExt = mediaUri.substringBefore('?')
+        val rawUriExt = mediaUri.substringBefore('#')
+            .substringBefore('?')
             .substringAfterLast('/', "")
             .substringAfterLast('.', "")
             .lowercase()
             .filter { it.isLetterOrDigit() }
             .take(5)
+        val uriExt = if (rawUriExt in Rx.KNOWN_AUDIO_EXTS) rawUriExt else ""
+        val cleanMime = mimeType?.substringBefore(';')?.trim()?.lowercase()
         val ext = uriExt.ifBlank {
-            when (mimeType?.lowercase()) {
+            when (cleanMime) {
                 "audio/mpeg" -> "mp3"
-                "audio/mp4", "audio/x-m4a" -> "m4a"
+                "audio/mp4", "audio/x-m4a", "audio/m4a", "audio/mp4a-latm" -> "m4a"
+                "audio/aac" -> "aac"
                 "audio/flac", "audio/x-flac" -> "flac"
                 "audio/ogg" -> "ogg"
                 "audio/opus" -> "opus"
                 "audio/wav", "audio/x-wav" -> "wav"
+                "audio/webm" -> "webm"
                 else -> "mp3"
             }
         }
@@ -2798,5 +2805,33 @@ object SonoraLogic {
 
     /** Letter scale at [wave] — the v1.1.9 breathing scale (0.97..1.02). */
     fun badgeLetterScale(wave: Float): Float = 0.97f + 0.05f * wave
+
+    private object Rx {
+        val MULTI_SPACE = Regex("\\s+")
+        val NON_ALNUM_SPACE = Regex("[^a-z0-9 ]")
+        val NON_ALNUM = Regex("[^a-z0-9]")
+        val PAREN_BRACKET_CAPTURE = Regex("[\\(\\[]([^\\(\\)\\[\\]]*)[\\)\\]]")
+        val PAREN_BRACKET_ANY = Regex("[\\(\\[][^\\(\\)\\[\\]]*[\\)\\]]")
+        val FEAT_SPLIT = Regex("\\b(feat\\.?|ft\\.?|featuring)\\b")
+        val FEAT_SPLIT_ICASE = Regex("(?i)\\b(feat\\.?|ft\\.?|featuring)\\b")
+        val FILE_INVALID_CHARS = Regex("[\\\\/:*?\"<>|\\p{Cntrl}]")
+        val SAAVN_SUCCESS = Regex("\"success\"\\s*:\\s*true")
+        val CHART_SPAM_TITLE = Regex("^\\d{4}\\s*[-–].*(tollywood|bollywood|kollywood|hits|special)")
+        val OMPS_PAREN = Regex("(?i)\\(original motion picture soundtrack\\)")
+        val OMPS_DASH = Regex("(?i)[-–]\\s*original motion picture soundtrack\\s*$")
+        val LUCENE_BOOL_OPS = setOf("AND", "OR", "NOT", "TO")
+        val KNOWN_AUDIO_EXTS = setOf(
+            "mp3", "m4a", "mp4", "aac", "flac", "ogg", "opus", "wav", "wma", "alac", "webm", "3gp",
+        )
+        val VERSION_WORDS_RX: Map<String, Regex> by lazy {
+            VERSION_WORDS.associateWith { w -> Regex("\\b" + Regex.escape(w) + "\\b") }
+        }
+        val MOVIE_LANG_DASH_RX: List<Regex> by lazy {
+            MOVIE_LANG_SUFFIXES.map { lang -> Regex("(?i)[-–]\\s*$lang\\s*$") }
+        }
+        val MOVIE_LANG_PAREN_RX: List<Regex> by lazy {
+            MOVIE_LANG_SUFFIXES.map { lang -> Regex("(?i)\\($lang\\)\\s*$") }
+        }
+    }
 
 }

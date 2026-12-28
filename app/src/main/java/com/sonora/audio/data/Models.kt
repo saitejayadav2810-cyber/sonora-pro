@@ -144,6 +144,7 @@ data class HearingProfileState(
     val testTakenMs: Long = 0L,
     val toneBassTreble: Int = 0,       // −50..+50 (Bass −, Treble +)
     val toneInstrumentVocal: Int = 0,  // −50..+50 (Instrument −, Vocal +)
+    val strengthPct: Int = 100,        // 25..100 (%) comfort scaling over hearing lifts
 )
 
 /** ReplayGain tags parsed from a local file (Phase 6). Null fields = tag absent. */

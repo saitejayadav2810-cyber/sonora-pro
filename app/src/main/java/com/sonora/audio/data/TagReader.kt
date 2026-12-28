@@ -44,16 +44,28 @@ object TagReader {
         }
     }
 
+    private fun openTrackStream(context: Context, track: AudioTrack): InputStream? {
+        if (track.filePath.isNotBlank()) {
+            try {
+                val f = File(track.filePath)
+                if (f.canRead()) return FileInputStream(f)
+            } catch (_: Throwable) {
+                // Fall back to ContentResolver under Scoped Storage / races.
+            }
+        }
+        if (track.mediaUri.isBlank()) return null
+        return try {
+            context.contentResolver.openInputStream(Uri.parse(track.mediaUri))
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     /** Reads up to [maxBytes] from the start of a local track's stream. */
     fun readBytes(context: Context, track: AudioTrack, maxBytes: Int): ByteArray? {
-        val stream: InputStream? = when {
-            track.filePath.isNotBlank() && File(track.filePath).canRead() ->
-                FileInputStream(File(track.filePath))
-            else -> try {
-                context.contentResolver.openInputStream(Uri.parse(track.mediaUri))
-            } catch (_: Throwable) { null }
-        }
-        return stream?.use { input ->
+        if (maxBytes <= 0) return ByteArray(0)
+        val stream = openTrackStream(context, track) ?: return null
+        return stream.use { input ->
             val buffer = ByteArray(maxBytes)
             var total = 0
             while (total < buffer.size) {
@@ -66,14 +78,8 @@ object TagReader {
     }
 
     private fun readHead(context: Context, track: AudioTrack): ByteArray? {
-        val stream: InputStream? = when {
-            track.filePath.isNotBlank() && File(track.filePath).canRead() ->
-                FileInputStream(File(track.filePath))
-            else -> try {
-                context.contentResolver.openInputStream(Uri.parse(track.mediaUri))
-            } catch (_: Throwable) { null }
-        }
-        return stream?.use { input ->
+        val stream = openTrackStream(context, track) ?: return null
+        return stream.use { input ->
             val buffer = ByteArray(MAX_HEAD_BYTES)
             var total = 0
             var nextParseCheck = 65_536

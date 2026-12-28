@@ -3,6 +3,7 @@ package com.sonora.audio.player
 import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.BaseAudioProcessor
+import androidx.media3.common.util.UnstableApi
 import com.sonora.audio.data.DiagLog
 import com.sonora.audio.data.DspLogic
 import java.nio.ByteBuffer
@@ -40,6 +41,7 @@ import kotlin.math.roundToInt
  * Settings are read from [DspRuntime] per buffer, so UI changes
  * apply live without rebuilding the player.
  */
+@androidx.annotation.OptIn(markerClass = [UnstableApi::class])
 class SonoraAudioProcessor : BaseAudioProcessor() {
 
     private var sampleRate = -1
@@ -115,12 +117,14 @@ class SonoraAudioProcessor : BaseAudioProcessor() {
     private var lastSyncedSampleRate = -1
     private var lastSyncedChannelCount = -1
     private var lastSyncedBypassed = false
+    private var limiterActive = false
     private var cachedTransparent = true
 
-    /** Rebuilds filter/stage configuration only when the effective DSP state actually changed. */
+    /** Rebuilds filter/stage configuration atomically from [DspRuntime.snapshot] when changed. */
     private fun syncChainConfig() {
-        val rev = DspRuntime.revision.value
-        val bypassed = DspRuntime.dspBypassed
+        val snap = DspRuntime.snapshot()
+        val rev = snap.revision
+        val bypassed = snap.bypassed
         if (rev == lastSyncedRevision &&
             sampleRate == lastSyncedSampleRate &&
             channelCount == lastSyncedChannelCount &&
@@ -131,17 +135,13 @@ class SonoraAudioProcessor : BaseAudioProcessor() {
         lastSyncedChannelCount = channelCount
         lastSyncedBypassed = bypassed
 
-        val gains = DspRuntime.activeGains()
-        val totalDb = DspRuntime.totalGainDb()
-        val (bal, lim) = stageSettings()
-        val hearL = DspRuntime.hearingGains(0)
-        val hearR = DspRuntime.hearingGains(1)
-        val tiltDb = if (DspRuntime.toneActive) {
-            DspLogic.toneTiltDb(DspRuntime.toneBassTreble)
-        } else 0f
-        val bellDb = if (DspRuntime.toneActive) {
-            DspLogic.vocalBellDb(DspRuntime.toneInstrumentVocal)
-        } else 0f
+        val gains = snap.activeGains()
+        val totalDb = snap.totalGainDb()
+        val (bal, lim) = snap.stageSettings()
+        val hearL = snap.hearingGains(0)
+        val hearR = snap.hearingGains(1)
+        val tiltDb = if (snap.toneActive) DspLogic.toneTiltDb(snap.toneBassTreble) else 0f
+        val bellDb = if (snap.toneActive) DspLogic.vocalBellDb(snap.toneInstrumentVocal) else 0f
 
         eqActive = !isTransparent(gains, totalDb)
         val totalLinearDb = if (eqActive) totalDb else 0.0
@@ -157,6 +157,7 @@ class SonoraAudioProcessor : BaseAudioProcessor() {
         }
         toneActive = tiltDb != 0f || bellDb != 0f
         toneStages.forEach { it.configure(sampleRate, tiltDb, bellDb) }
+        limiterActive = lim
         stereoStage.configure(sampleRate, bal, lim)
         cachedTransparent = !eqActive && !hearingActive && !toneActive && bal == 0f && !lim
     }
@@ -164,7 +165,7 @@ class SonoraAudioProcessor : BaseAudioProcessor() {
     private fun isTransparent(gains: FloatArray, totalDb: Double): Boolean =
         gains.all { it == 0f } && kotlin.math.abs(totalDb) < 0.001
 
-    /** One frame in-place through hearing → tone → EQ (each when active), then the stereo stage. */
+    /** One frame in-place through hearing -> tone -> EQ (each when active), then soft-clip/stereo stage. */
     private fun processFrameInPlace(frame: DoubleArray, chCount: Int) {
         if (hearingActive) {
             for (i in 0 until chCount) frame[i] = hearingChains[i].processNoClip(frame[i])
@@ -174,6 +175,8 @@ class SonoraAudioProcessor : BaseAudioProcessor() {
         }
         if (eqActive) {
             for (i in 0 until chCount) frame[i] = chains[i].process(frame[i])
+        } else if ((hearingActive || toneActive) && !limiterActive) {
+            for (i in 0 until chCount) frame[i] = DspLogic.softClip(frame[i])
         }
         if (chCount == 1) {
             frame[0] = stereoStage.processMono(frame[0])

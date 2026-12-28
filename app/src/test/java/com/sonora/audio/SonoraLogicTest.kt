@@ -3593,4 +3593,218 @@ class SonoraLogicTest {
         assertEquals(2, SonoraLogic.effectivePlayerRepeatMode(repeatMode = 0, loopContext = true, singleMode = false))
         assertEquals(0, SonoraLogic.effectivePlayerRepeatMode(repeatMode = 0, loopContext = false, singleMode = false))
     }
+
+    @Test fun hearingIsoOffsets_exactInterpolatedAndClamped() {
+        assertEquals(10.5f, DspLogic.hearingIsoOffsetDb(125), 1e-4f)
+        assertEquals(0.0f, DspLogic.hearingIsoOffsetDb(1000), 1e-4f)
+        assertEquals(-2.5f, DspLogic.hearingIsoOffsetDb(4000), 1e-4f)
+        assertEquals(4.5f, DspLogic.hearingIsoOffsetDb(8000), 1e-4f)
+        // Clamped outside test band range.
+        assertEquals(10.5f, DspLogic.hearingIsoOffsetDb(60), 1e-4f)
+        assertEquals(4.5f, DspLogic.hearingIsoOffsetDb(16000), 1e-4f)
+        // Log-midpoint between 125 Hz (10.5) and 250 Hz (5.5) sits near geometric mean (~177 Hz -> ~8.0 dB).
+        assertEquals(8.0f, DspLogic.hearingIsoOffsetDb(177), 0.1f)
+        // Calibrated digital level respects [-55, 0] dB safety floor/ceiling.
+        assertEquals(0.0f, DspLogic.hearingIsoCalibratedLevelDb(125, -10f), 1e-4f)
+        assertEquals(-49.5f, DspLogic.hearingIsoCalibratedLevelDb(125, -60f), 1e-4f)
+        assertEquals(-52.5f, DspLogic.hearingIsoCalibratedLevelDb(4000, -50f), 1e-4f)
+    }
+
+    @Test fun hearingNextStep_hughsonWestlakeBracketingAndFalsePositiveRecovery() {
+        val start = DspLogic.HearingStepState(hlDb = -50f)
+        val (up, res1) = DspLogic.hearingNextStep(start, heard = false)
+        assertNull(res1)
+        assertEquals(-45f, up.hlDb, 1e-4f)
+        assertFalse(up.coarseFound)
+
+        // First heard at -20 dB enters 2.5 dB fine probe down to -22.5 dB.
+        val (fine, res2) = DspLogic.hearingNextStep(
+            DspLogic.HearingStepState(hlDb = -20f), heard = true,
+        )
+        assertNull(res2)
+        assertEquals(-22.5f, fine.hlDb, 1e-4f)
+        assertTrue(fine.coarseFound)
+        assertFalse(fine.awaitingConfirm)
+
+        // Hearing fine probe resolves threshold at -22.5 dB immediately.
+        val (_, resolvedFine) = DspLogic.hearingNextStep(fine, heard = true)
+        assertEquals(-22.5f, resolvedFine!!, 1e-4f)
+
+        // Missing fine probe steps back up +2.5 dB for confirmation.
+        val (confirm, res3) = DspLogic.hearingNextStep(fine, heard = false)
+        assertNull(res3)
+        assertEquals(-20f, confirm.hlDb, 1e-4f)
+        assertTrue(confirm.awaitingConfirm)
+
+        // Confirming resolves -20 dB; failing confirmation recovers back to coarse at -15 dB.
+        val (_, resolvedConfirm) = DspLogic.hearingNextStep(confirm, heard = true)
+        assertEquals(-20f, resolvedConfirm!!, 1e-4f)
+
+        val (recovered, res4) = DspLogic.hearingNextStep(confirm, heard = false)
+        assertNull(res4)
+        assertEquals(-15f, recovered.hlDb, 1e-4f)
+        assertFalse(recovered.coarseFound)
+        assertFalse(recovered.awaitingConfirm)
+
+        // Ceiling at 0 dB HL terminates cleanly.
+        val (_, atMax) = DspLogic.hearingNextStep(
+            DspLogic.HearingStepState(hlDb = 0f), heard = false,
+        )
+        assertEquals(0f, atMax!!, 1e-4f)
+    }
+
+    @Test fun hearingCalibratedPulseWav_strictChannelIsolationSilenceGapsAndPeakCap() {
+        fun readShortLE(b: ByteArray, off: Int): Int {
+            val v = (b[off].toInt() and 0xFF) or ((b[off + 1].toInt() and 0xFF) shl 8)
+            return if (v >= 32768) v - 65536 else v
+        }
+        val leftWav = DspLogic.hearingCalibratedPulseWavBytes(1000, ear = 0, hlDb = 0f, pulses = 3, sampleRate = 44100)
+        assertEquals("RIFF", String(leftWav, 0, 4, Charsets.US_ASCII))
+        assertEquals("WAVE", String(leftWav, 8, 4, Charsets.US_ASCII))
+        val pulseFrames = (44100 * 0.22).toInt()
+        val gapFrames = (44100 * 0.12).toInt()
+        val expectedFrames = 3 * pulseFrames + 2 * gapFrames
+        assertEquals(44 + expectedFrames * 4, leftWav.size)
+
+        var maxLeft = 0
+        for (i in 0 until expectedFrames) {
+            val off = 44 + i * 4
+            val l = readShortLE(leftWav, off)
+            val r = readShortLE(leftWav, off + 2)
+            assertEquals("Right channel must stay silent for left ear", 0, r)
+            val stride = pulseFrames + gapFrames
+            if (i % stride >= pulseFrames) {
+                assertEquals("Inter-pulse gap must be silent", 0, l)
+            }
+            maxLeft = maxOf(maxLeft, kotlin.math.abs(l))
+        }
+        assertTrue(maxLeft > 1000)
+        assertTrue(maxLeft <= (DspLogic.HEARING_TONE_MAX_PEAK * 32767.0).toInt() + 1)
+
+        val rightWav = DspLogic.hearingCalibratedPulseWavBytes(1000, ear = 1, hlDb = -10f, pulses = 2, sampleRate = 44100)
+        val rightFrames = 2 * pulseFrames + gapFrames
+        var maxRight = 0
+        for (i in 0 until rightFrames) {
+            val off = 44 + i * 4
+            val l = readShortLE(rightWav, off)
+            val r = readShortLE(rightWav, off + 2)
+            assertEquals("Left channel must stay silent for right ear", 0, l)
+            maxRight = maxOf(maxRight, kotlin.math.abs(r))
+        }
+        assertTrue(maxRight > 500)
+    }
+
+    @Test fun scaleHearingBands_andCombinedHeadroom_protectMultiLayerPeaks() {
+        val raw = floatArrayOf(10f, 8f, 6f, 0f, 4f, 12f, 2f, 0f, 0f, 0f)
+        val half = DspLogic.scaleHearingBands(raw, 50)
+        assertEquals(5f, half[0], 1e-4f)
+        assertEquals(6f, half[5], 1e-4f)
+        assertEquals(0f, DspLogic.scaleHearingBands(raw, 0)[0], 1e-4f)
+        assertEquals(12f, DspLogic.scaleHearingBands(raw, 200)[5], 1e-4f)
+
+        val eq = FloatArray(10) { if (it == 2) 4f else 0f }
+        val hearL = FloatArray(10) { if (it == 5) 9f else 0f }
+        val hearR = FloatArray(10) { if (it == 5) 6f else 0f }
+        val peak = DspLogic.combinedPeakGainDb(
+            eqGainsDb = eq, eqActive = true,
+            hearLeftDb = hearL, hearRightDb = hearR, hearingActive = true,
+            toneTiltDb = -2f, toneBellDb = 3f, toneActive = true,
+        )
+        // 4 (eq) + 9 (max hearing) + 2 (|tilt|) + 3 (bell) = 18 dB.
+        assertEquals(18.0, peak, 1e-4)
+
+        // When EQ is disabled, manual EQ preamp is ignored, yet Hearing + Tone headroom still protects peaks.
+        val total = DspLogic.combinedTotalGainDb(
+            preampDb = 5f,
+            autoPreamp = true,
+            eqGainsDb = eq, eqActive = false,
+            hearLeftDb = hearL, hearRightDb = hearR, hearingActive = true,
+            toneTiltDb = 0f, toneBellDb = 2f, toneActive = true,
+            mode = "off",
+            info = ReplayGainInfo(trackGainDb = 6.0),
+            rgPreampDb = 3f,
+        )
+        // -(9 + 2) = -11 dB; mode="off" ignores ReplayGain.
+        assertEquals(-11.0, total, 1e-4)
+    }
+
+    @Test fun archiveStreamUrl_rejectsTraversalAndEncodesSegments() {
+        assertEquals("", SonoraLogic.archiveStreamUrl("../etc", "passwd"))
+        assertEquals("", SonoraLogic.archiveStreamUrl("id/slash", "song.flac"))
+        assertEquals("", SonoraLogic.archiveStreamUrl("valid_id", "../secret.mp3"))
+        assertEquals("", SonoraLogic.archiveStreamUrl("valid_id", "folder/./song.mp3"))
+        assertEquals("", SonoraLogic.archiveStreamUrl("", "song.flac"))
+        assertEquals(
+            "https://archive.org/download/gd77-05-08/disc%201/Scarlet%20Begonias.flac",
+            SonoraLogic.archiveStreamUrl("gd77-05-08", "/disc 1/Scarlet Begonias.flac"),
+        )
+    }
+
+    @Test fun downloadFileName_sanitizesFragmentsDotsAndExtensions() {
+        assertEquals(
+            "Song Title.flac",
+            SonoraLogic.downloadFileName("..Song: Title?..", "https://example.com/a/b.flac?token=1#frag", null),
+        )
+        assertEquals(
+            "Track Name.mp3",
+            SonoraLogic.downloadFileName("Track/Name", "https://example.com/stream#part", "audio/mpeg"),
+        )
+        assertEquals(
+            "Sonora song.m4a",
+            SonoraLogic.downloadFileName("   ...   ", "https://cdn.test/audio.exe", "audio/mp4"),
+        )
+    }
+
+    @Test fun backupLogic_clampsNaNInfinityAndOutOfRangeValues() {
+        val rawJson = org.json.JSONObject(
+            """{"name":"Wild EQ","preampDb":999.0,"bassBoost":500,"virtualizer":-20,"bandGainsDb":["NaN","Infinity",-99.0,25.0,1.5]}""",
+        )
+        val preset = BackupLogic.eqPresetFromJson(rawJson)!!
+        assertEquals("Wild EQ", preset.name)
+        assertEquals(DspLogic.MAX_GAIN_DB, preset.preampDb, 1e-4f)
+        assertEquals(100, preset.bassBoost)
+        assertEquals(0, preset.virtualizer)
+        assertEquals(10, preset.bandGainsDb.size)
+        assertEquals(0f, preset.bandGainsDb[0], 1e-4f)
+        assertEquals(0f, preset.bandGainsDb[1], 1e-4f)
+        assertEquals(DspLogic.MIN_GAIN_DB, preset.bandGainsDb[2], 1e-4f)
+        assertEquals(DspLogic.MAX_GAIN_DB, preset.bandGainsDb[3], 1e-4f)
+        assertEquals(1.5f, preset.bandGainsDb[4], 1e-4f)
+    }
+
+    @Test fun dtoMappers_avoidsNullLiteralsAndHonorsDataSaver() {
+        val jamendoNulls = org.json.JSONObject()
+            .put("id", "99")
+            .put("name", org.json.JSONObject.NULL)
+            .put("artist_name", org.json.JSONObject.NULL)
+            .put("album_name", org.json.JSONObject.NULL)
+            .put("duration", 120)
+            .put("audio", "https://cdn.jamendo.com/track.mp3")
+            .put("image", org.json.JSONObject.NULL)
+        val jTrack = DtoMappers.jamendoTrack(jamendoNulls)!!
+        assertEquals("Untitled", jTrack.title)
+        assertEquals("Jamendo Artist", jTrack.artist)
+        assertEquals("Jamendo", jTrack.album)
+        assertNull(jTrack.artworkUri)
+        assertFalse(jTrack.attribution.orEmpty().contains("null"))
+
+        val saavnJson = org.json.JSONObject()
+            .put("id", "abc")
+            .put("name", "Melody &amp; Rhythm")
+            .put("duration", 200)
+            .put(
+                "downloadUrl",
+                org.json.JSONArray()
+                    .put(org.json.JSONObject().put("quality", "96kbps").put("url", "https://cdn.test/96.mp4"))
+                    .put(org.json.JSONObject().put("quality", "320kbps").put("url", "https://cdn.test/320.mp4")),
+            )
+        val hq = DtoMappers.saavnTrack(saavnJson, useDataSaver = false)!!
+        assertEquals("https://cdn.test/320.mp4", hq.mediaUri)
+        assertEquals(320, hq.bitrateKbps)
+        assertEquals("Melody & Rhythm", hq.title)
+
+        val saver = DtoMappers.saavnTrack(saavnJson, useDataSaver = true)!!
+        assertEquals("https://cdn.test/96.mp4", saver.mediaUri)
+        assertEquals(96, saver.bitrateKbps)
+    }
 }

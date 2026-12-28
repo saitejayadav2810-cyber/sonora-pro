@@ -14,7 +14,7 @@ class LocalSource : MusicSource {
     private val tracksRef = AtomicReference<List<AudioTrack>>(emptyList())
 
     fun updateTracks(tracks: List<AudioTrack>) {
-        tracksRef.set(tracks)
+        tracksRef.set(tracks.toList())
     }
 
     fun tracks(): List<AudioTrack> = tracksRef.get()

@@ -426,16 +426,20 @@ fun HomeScreen(
         )
         if (feeds.fetchStamps["playlists"] != stamp) {
             feeds.fetchStamps["playlists"] = stamp
-            val result = ui.repository.teluguMoviePlaylists()
-            if (feeds.fetchStamps["playlists"] == stamp) {
-                if (result.isNotEmpty() || teluguPlaylists == null) {
-                    teluguPlaylists = result
-                }
-                if (result.isNotEmpty()) {
-                    withContext(Dispatchers.IO) {
-                        ui.store.saveFeedCache("feed:$key:playlists", ui.store.encodeAlbums(result))
+            if (ui.settings.sourceSaavn && !ui.settings.offlineOnly) {
+                val result = ui.repository.teluguMoviePlaylists()
+                if (feeds.fetchStamps["playlists"] == stamp) {
+                    if (result.isNotEmpty() || teluguPlaylists == null) {
+                        teluguPlaylists = result
+                    }
+                    if (result.isNotEmpty()) {
+                        withContext(Dispatchers.IO) {
+                            ui.store.saveFeedCache("feed:$key:playlists", ui.store.encodeAlbums(result))
+                        }
                     }
                 }
+            } else if (teluguPlaylists == null) {
+                teluguPlaylists = emptyList()
             }
         }
     }
@@ -463,6 +467,8 @@ fun HomeScreen(
                         }
                     }
                 }
+            } else if (teluguTrending == null) {
+                teluguTrending = emptyList()
             }
         }
     }
@@ -477,17 +483,21 @@ fun HomeScreen(
         )
         if (feeds.fetchStamps["movies"] != stamp) {
             feeds.fetchStamps["movies"] = stamp
-            kotlinx.coroutines.delay(180)
-            val result = ui.repository.movies()
-            if (feeds.fetchStamps["movies"] == stamp) {
-                if (result.isNotEmpty() || movies == null) {
-                    movies = result
-                }
-                if (result.isNotEmpty()) {
-                    withContext(Dispatchers.IO) {
-                        ui.store.saveFeedCache("feed:$key:movies", ui.store.encodeAlbums(result))
+            if (ui.settings.sourceSaavn && !ui.settings.offlineOnly) {
+                kotlinx.coroutines.delay(180)
+                val result = ui.repository.movies()
+                if (feeds.fetchStamps["movies"] == stamp) {
+                    if (result.isNotEmpty() || movies == null) {
+                        movies = result
+                    }
+                    if (result.isNotEmpty()) {
+                        withContext(Dispatchers.IO) {
+                            ui.store.saveFeedCache("feed:$key:movies", ui.store.encodeAlbums(result))
+                        }
                     }
                 }
+            } else if (movies == null) {
+                movies = emptyList()
             }
         }
     }
@@ -511,17 +521,21 @@ fun HomeScreen(
         )
         if (feeds.fetchStamps["moods"] != stamp) {
             feeds.fetchStamps["moods"] = stamp
-            kotlinx.coroutines.delay(300)
-            val result = ui.repository.moodPlaylists()
-            if (feeds.fetchStamps["moods"] == stamp) {
-                if (result.isNotEmpty() || moodPlaylists == null) {
-                    moodPlaylists = result
-                }
-                if (result.isNotEmpty()) {
-                    withContext(Dispatchers.IO) {
-                        ui.store.saveFeedCache("feed:$key:moods", ui.store.encodeAlbumMap(result))
+            if (ui.settings.sourceSaavn && !ui.settings.offlineOnly) {
+                kotlinx.coroutines.delay(300)
+                val result = ui.repository.moodPlaylists()
+                if (feeds.fetchStamps["moods"] == stamp) {
+                    if (result.isNotEmpty() || moodPlaylists == null) {
+                        moodPlaylists = result
+                    }
+                    if (result.isNotEmpty()) {
+                        withContext(Dispatchers.IO) {
+                            ui.store.saveFeedCache("feed:$key:moods", ui.store.encodeAlbumMap(result))
+                        }
                     }
                 }
+            } else if (moodPlaylists == null) {
+                moodPlaylists = emptyMap()
             }
         }
     }
@@ -534,35 +548,34 @@ fun HomeScreen(
         )
         if (feeds.fetchStamps["browse"] != stamp) {
             feeds.fetchStamps["browse"] = stamp
-            kotlinx.coroutines.delay(400)
-            val result = ui.repository.categoryPlaylists()
-            if (feeds.fetchStamps["browse"] == stamp) {
-                if (result.isNotEmpty() || browsePlaylists == null) {
-                    browsePlaylists = result
-                }
-                if (result.isNotEmpty()) {
-                    withContext(Dispatchers.IO) {
-                        ui.store.saveFeedCache("feed:$key:browse", ui.store.encodeAlbumMap(result))
+            if (ui.settings.sourceSaavn && !ui.settings.offlineOnly) {
+                kotlinx.coroutines.delay(400)
+                val result = ui.repository.categoryPlaylists()
+                if (feeds.fetchStamps["browse"] == stamp) {
+                    if (result.isNotEmpty() || browsePlaylists == null) {
+                        browsePlaylists = result
+                    }
+                    if (result.isNotEmpty()) {
+                        withContext(Dispatchers.IO) {
+                            ui.store.saveFeedCache("feed:$key:browse", ui.store.encodeAlbumMap(result))
+                        }
                     }
                 }
+            } else if (browsePlaylists == null) {
+                browsePlaylists = emptyMap()
             }
         }
     }
-    // v1.1.11 (ITEM 2): the pull-to-refresh indicator ends when
-    // every feed this refresh re-ran has settled (each fetch effect
-    // above assigns a non-null value, success or failure). The
-    // trending feed is exempt when its source is off — it then
-    // never loads by design. A 30 s guard caps the indicator if a
-    // fetch hangs past its own timeouts.
     LaunchedEffect(
         feeds.refreshing, teluguPlaylists, teluguTrending, moodPlaylists, browsePlaylists,
         movies,
     ) {
-        val trendingSettled = teluguTrending != null ||
-            !ui.settings.sourceSaavn || ui.settings.offlineOnly
-        if (feeds.refreshing && teluguPlaylists != null && trendingSettled &&
-            moodPlaylists != null && browsePlaylists != null && movies != null
-        ) {
+        val onlineEnabled = ui.settings.sourceSaavn && !ui.settings.offlineOnly
+        val settled = !onlineEnabled || (
+            teluguPlaylists != null && teluguTrending != null &&
+                moodPlaylists != null && browsePlaylists != null && movies != null
+            )
+        if (feeds.refreshing && settled) {
             feeds.refreshing = false
         }
     }
@@ -593,6 +606,7 @@ fun HomeScreen(
         return
     }
     if (page == SonoraLogic.NavPage.Movies) {
+        val homeScope = androidx.compose.runtime.rememberCoroutineScope()
         MoviesScreen(
             ui = ui,
             initial = movies,
@@ -607,7 +621,7 @@ fun HomeScreen(
                 )
                 feeds.fetchStamps["movies"] = stamp
                 if (loaded.isNotEmpty()) {
-                    kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                    homeScope.launch(Dispatchers.IO) {
                         ui.store.saveFeedCache("feed:$key:movies", ui.store.encodeAlbums(loaded))
                     }
                 }
@@ -695,16 +709,17 @@ fun HomeScreen(
             androidx.compose.material3.pulltorefresh.PullToRefreshDefaults.Indicator(
                 state = pullState,
                 isRefreshing = feeds.refreshing,
-                containerColor = So.Elevated,
+                containerColor = So.SurfaceGlassStrong,
                 color = So.Accent,
                 modifier = Modifier.align(androidx.compose.ui.Alignment.TopCenter),
             )
         },
     ) {
+    val haptic = rememberProHaptic()
     LazyColumn(Modifier.fillMaxSize(), state = feeds.listState) {
         item {
             Row(
-                Modifier.fillMaxWidth().padding(end = 8.dp),
+                Modifier.fillMaxWidth().padding(end = 12.dp),
                 verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
             ) {
                 Column {
@@ -718,22 +733,12 @@ fun HomeScreen(
                         "Sonora Pro",
                         style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
                         color = So.Muted,
-                        // v1.1.18 (D): 4dp — the language chip row
-                        // sits immediately under this subtitle.
                         modifier = Modifier.padding(start = 16.dp, bottom = 4.dp),
                     )
                 }
-                // v1.1.9: the M2 rainbow name badge, centred in the
-                // space between the greeting block and the search icon.
-                // v1.1.10: fully customisable (Settings → Name Badge);
-                // the config re-reads on every version bump, and the
-                // default config IS the v1.1.9 M2 look.
                 val badgeConfig = remember(ui.version) { ui.settings.badgeConfig() }
                 Box(
                     Modifier.weight(1f),
-                    // v1.1.18 (Workstream C): the badge's Home
-                    // alignment is user-chosen (default Centre =
-                    // the shipped look).
                     contentAlignment = when (badgeConfig.homeAlign) {
                         SonoraLogic.BADGE_ALIGN_LEFT ->
                             androidx.compose.ui.Alignment.CenterStart
@@ -744,42 +749,38 @@ fun HomeScreen(
                 ) {
                     NameBadge(config = badgeConfig)
                 }
-                // Home search: songs across all enabled sources.
-                IconButton(
-                    onClick = { onOpenPage(SonoraLogic.NavPage.LocalSearch) },
-                    modifier = Modifier.size(48.dp),
+                GlassSurface(
+                    shape = androidx.compose.foundation.shape.CircleShape,
+                    strong = true,
                 ) {
-                    Icon(
-                        Icons.Filled.Search,
-                        contentDescription = "Search songs",
-                        tint = So.Text,
-                    )
+                    IconButton(
+                        onClick = {
+                            haptic(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                            onOpenPage(SonoraLogic.NavPage.LocalSearch)
+                        },
+                        modifier = Modifier.size(42.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.Search,
+                            contentDescription = "Search songs",
+                            tint = So.Text,
+                        )
+                    }
                 }
             }
         }
-        // v1.1.18 (Workstream D, design LOCKED by the user from a
-        // composite on his own screenshot): the suggestion-language
-        // chips — a horizontally scrollable row of SMALL chips
-        // immediately under the header (~4dp below the "Sonora
-        // Audio" subtitle; the larger section gap sits below the
-        // row, before "Your playlists"). Compact: 13sp labels, 30dp
-        // height — six languages fit a ~360dp width and the seventh
-        // cuts at the edge as the scroll cue. Selected = accent
-        // fill + OnAccent label; unselected = elevated fill +
-        // border + So.Text label (the app's FilterChip language).
-        // v1.1.22: the language strip can be hidden in Settings →
-        // Appearance; the chosen language still drives the feeds.
         if (So.showLanguageChips) item {
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.padding(top = 2.dp, bottom = 2.dp),
+                modifier = Modifier.padding(top = 4.dp, bottom = 4.dp),
             ) {
                 items(SonoraLogic.SUGGESTION_LANGUAGES, key = { it.key }) { lang ->
                     LanguageChip(
                         label = lang.label,
                         selected = lang.key == languageKey,
                         onClick = {
+                            haptic(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
                             if (lang.key != languageKey) {
                                 ui.settings.suggestionLanguageKey = lang.key
                                 languageKey = lang.key
@@ -792,10 +793,6 @@ fun HomeScreen(
                 }
             }
         }
-        // v1.1.8 (item 1): "Your playlists" — the user's own
-        // created playlists, prominent at the top of Home, ahead of
-        // every online section. Tap opens the playlist detail; the
-        // New button runs the existing create flow right here.
         if (So.showYourPlaylistsOnHome) item {
             Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 SectionHeader("Your playlists", modifier = Modifier.weight(1f))
@@ -824,38 +821,42 @@ fun HomeScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     items(myPlaylists, key = { it.id }) { playlist ->
-                        Column(
-                            Modifier.animateItem().width(140.dp).clickable { ui.onPlaylist(playlist.id) },
+                        GlassSurface(
+                            modifier = Modifier
+                                .animateItem()
+                                .width(148.dp)
+                                .clickable { ui.onPlaylist(playlist.id) },
+                            shape = RoundedCornerShape(So.CardCorner),
                         ) {
-                            val cover = myCovers[playlist.id]
-                            if (cover != null) {
-                                ArtworkImage(cover, 140.dp, 12.dp)
-                            } else {
-                                // Initial tile when the playlist has
-                                // no artwork yet.
-                                Box(
-                                    Modifier.size(140.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(So.Elevated),
-                                    contentAlignment = androidx.compose.ui.Alignment.Center,
-                                ) {
-                                    Text(
-                                        playlist.name.trim().firstOrNull()?.uppercase() ?: "♪",
-                                        color = So.Accent, fontWeight = FontWeight.Bold,
-                                        style = androidx.compose.material3.MaterialTheme.typography.headlineMedium,
-                                    )
+                            Column(Modifier.padding(8.dp)) {
+                                val cover = myCovers[playlist.id]
+                                if (cover != null) {
+                                    ArtworkImage(cover, 132.dp, 10.dp)
+                                } else {
+                                    Box(
+                                        Modifier.size(132.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(So.Accent.copy(alpha = 0.14f)),
+                                        contentAlignment = androidx.compose.ui.Alignment.Center,
+                                    ) {
+                                        Text(
+                                            playlist.name.trim().firstOrNull()?.uppercase() ?: "♪",
+                                            color = So.Accent, fontWeight = FontWeight.Bold,
+                                            style = androidx.compose.material3.MaterialTheme.typography.headlineMedium,
+                                        )
+                                    }
                                 }
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    playlist.name, color = So.Text, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    style = androidx.compose.material3.MaterialTheme.typography.titleSmall,
+                                )
+                                Text(
+                                    if (playlist.trackCount == 1) "1 song" else "${playlist.trackCount} songs",
+                                    color = So.Muted, maxLines = 1,
+                                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                                )
                             }
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                playlist.name, color = So.Text, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                                style = androidx.compose.material3.MaterialTheme.typography.titleMedium,
-                            )
-                            Text(
-                                if (playlist.trackCount == 1) "1 song" else "${playlist.trackCount} songs",
-                                color = So.Muted, maxLines = 1,
-                                style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
-                            )
                         }
                     }
                 }
@@ -1099,14 +1100,14 @@ fun HomeScreen(
 private fun LanguageChip(label: String, selected: Boolean, onClick: () -> Unit) {
     Box(
         Modifier.height(30.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (selected) So.Accent else So.Elevated)
+            .clip(RoundedCornerShape(50))
+            .background(if (selected) So.Accent else So.SurfaceGlass)
             .then(
                 if (selected) Modifier
-                else Modifier.border(1.dp, So.Border, RoundedCornerShape(8.dp)),
+                else Modifier.border(1.dp, So.GlassBorder, RoundedCornerShape(50)),
             )
             .clickable { onClick() }
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = 12.dp),
         contentAlignment = androidx.compose.ui.Alignment.Center,
     ) {
         Text(
@@ -1121,40 +1122,45 @@ private fun LanguageChip(label: String, selected: Boolean, onClick: () -> Unit) 
     }
 }
 
-/**
- * The playlist card carousel (cover, name, artist, "N songs •
- * Online") shared by Home's "<Language> Movie Playlists" row and
- * the All Playlists browse page's movie section.
- */
 @Composable
 private fun PlaylistCarousel(
     playlists: List<com.sonora.audio.data.AlbumInfo>,
     onOpen: (com.sonora.audio.data.AlbumInfo) -> Unit,
 ) {
+    val haptic = rememberProHaptic()
     LazyRow(
         contentPadding = PaddingValues(horizontal = 16.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         items(playlists, key = { it.key }) { album ->
-            Column(
-                Modifier.animateItem().width(140.dp).clickable { onOpen(album) },
+            GlassSurface(
+                modifier = Modifier
+                    .animateItem()
+                    .width(148.dp)
+                    .clickable {
+                        haptic(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                        onOpen(album)
+                    },
+                shape = RoundedCornerShape(So.CardCorner),
             ) {
-                ArtworkImage(album.artworkUri, 140.dp, 12.dp)
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    album.name, color = So.Text, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                    style = androidx.compose.material3.MaterialTheme.typography.titleMedium,
-                )
-                Text(
-                    album.artist, color = So.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
-                )
-                Text(
-                    "${album.trackCount} songs • " +
-                        SonoraLogic.sourceDisplayName(album.sourceType),
-                    color = So.Muted, maxLines = 1,
-                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
-                )
+                Column(Modifier.padding(8.dp)) {
+                    ArtworkImage(album.artworkUri, 132.dp, 10.dp)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        album.name, color = So.Text, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = androidx.compose.material3.MaterialTheme.typography.titleSmall,
+                    )
+                    Text(
+                        album.artist, color = So.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                    )
+                    Text(
+                        "${album.trackCount} songs • " +
+                            SonoraLogic.sourceDisplayName(album.sourceType),
+                        color = So.Muted, maxLines = 1,
+                        style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                    )
+                }
             }
         }
     }
@@ -1166,64 +1172,51 @@ private fun TrackCarousel(
     tracks: List<AudioTrack>,
     label: String = "",
 ) {
+    val haptic = rememberProHaptic()
     LazyRow(
         contentPadding = PaddingValues(horizontal = 16.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         items(tracks, key = { it.id }) { track ->
-            Column(
-                // v1.1.34: carousel tap queues the displayed list
-                // in order and loops it (context label for queue sheet).
-                Modifier.animateItem().width(120.dp).clickable {
-                    ui.onPlayContext(tracks, tracks.indexOf(track), label)
-                },
+            GlassSurface(
+                modifier = Modifier
+                    .animateItem()
+                    .width(128.dp)
+                    .clickable {
+                        haptic(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                        ui.onPlayContext(tracks, tracks.indexOf(track), label)
+                    },
+                shape = RoundedCornerShape(So.CardCorner),
             ) {
-                ArtworkImage(track.artworkUri, 120.dp, 12.dp)
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    track.title, color = So.Text, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    style = androidx.compose.material3.MaterialTheme.typography.titleMedium,
-                )
-                Text(
-                    track.artist, color = So.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
-                )
+                Column(Modifier.padding(8.dp)) {
+                    ArtworkImage(track.artworkUri, 112.dp, 10.dp)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        track.title, color = So.Text, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = androidx.compose.material3.MaterialTheme.typography.titleSmall,
+                    )
+                    Text(
+                        track.artist, color = So.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                    )
+                }
             }
         }
     }
 }
 
-/**
- * Home search. v1.1.3 (item 15) built this local-only; v1.1.5
- * widened it at the user's order: SONGS across every enabled source,
- * exactly like the Search page's Songs tab, but still SONGS ONLY —
- * no albums, artists or playlists here. Local matches lead (his
- * files, instant); online results append per source as they arrive.
- * Tapping a result plays it with the displayed list as the queue.
- */
 @Composable
 private fun LocalSongSearch(ui: SonoraUi, onClose: () -> Unit) {
     val (currentId, playingNow) = ui.playingState()
     val pendingId = ui.pendingState()
     var query by rememberSaveable { mutableStateOf("") }
     androidx.activity.compose.BackHandler(enabled = true) { onClose() }
-    // Local library matches render instantly (no network involved).
     val localResults = remember(query, ui.localTracks) {
         if (query.isBlank()) ui.localTracks
         else ui.localTracks.filter {
             com.sonora.audio.data.SonoraLogic.matches(query, it.title, it.artist, it.album)
         }
     }
-    // v1.1.5: Home search now spans every enabled source, SONGS
-    // ONLY (the item-15 scope change). Online results come from the
-    // repository's existing per-source song search — the same call
-    // the Search page's Songs tab uses — fetched source by source in
-    // the Search page's order (Saavn, Archive, Audius, Jamendo) and
-    // appended as each answers, so a slow or dead source never blocks
-    // the local results or the sources behind it. Dedupe is the
-    // item-19 content dedupe WITHIN the online group only: a local
-    // file and its online twin are different entries (his file vs a
-    // stream) and both stay.
     var onlineResults by remember { mutableStateOf<List<AudioTrack>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
     var failedSources by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -1265,31 +1258,48 @@ private fun LocalSongSearch(ui: SonoraUi, onClose: () -> Unit) {
     }
     val results = localResults + onlineResults
     Column(Modifier.fillMaxSize().screenEnter()) {
-        OutlinedTextField(
-            value = query,
-            onValueChange = { query = it },
-            // v1.1.9: placeholder can never wrap (input sweep).
-            placeholder = {
-                Text(
-                    "Search songs", maxLines = 1, softWrap = false,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            },
-            leadingIcon = {
-                IconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
-                    Icon(Icons.Filled.ArrowBack, contentDescription = "Back to home", tint = So.Text)
-                }
-            },
-            trailingIcon = {
-                if (query.isNotEmpty()) {
-                    IconButton(onClick = { query = "" }) {
-                        Icon(Icons.Filled.Clear, contentDescription = "Clear search")
+        GlassSurface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            shape = RoundedCornerShape(So.CardCorner),
+            strong = true,
+        ) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = {
+                    Text(
+                        "Search songs",
+                        color = So.Muted,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                leadingIcon = {
+                    IconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
+                        Icon(Icons.Filled.ArrowBack, contentDescription = "Back to home", tint = So.Text)
                     }
-                }
-            },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth().padding(16.dp),
-        )
+                },
+                trailingIcon = {
+                    if (query.isNotEmpty()) {
+                        IconButton(onClick = { query = "" }) {
+                            Icon(Icons.Filled.Clear, contentDescription = "Clear search", tint = So.Muted)
+                        }
+                    }
+                },
+                singleLine = true,
+                colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = androidx.compose.ui.graphics.Color.Transparent,
+                    unfocusedBorderColor = androidx.compose.ui.graphics.Color.Transparent,
+                    focusedTextColor = So.Text,
+                    unfocusedTextColor = So.Text,
+                    cursorColor = So.Accent,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
         if (searching) {
             Text(
                 "Searching online…",
@@ -1333,14 +1343,6 @@ private fun LocalSongSearch(ui: SonoraUi, onClose: () -> Unit) {
     }
 }
 
-/**
- * v1.1.3 (item 17): the full Telugu Trending list. The Saavn mirrors
- * ignore `page`, so the feed paginates by query chunks (see
- * SaavnSource.trendingChunk): scrolling near the bottom loads the
- * next chunk and appends it deduped, until the query list is
- * genuinely exhausted — measured live at 601 unique songs
- * (23 Nov 2026). Tapping a song plays with the LOADED list as queue.
- */
 @Composable
 private fun TrendingScreen(ui: SonoraUi, onClose: () -> Unit) {
     val (currentId, playingNow) = ui.playingState()
@@ -1353,11 +1355,13 @@ private fun TrendingScreen(ui: SonoraUi, onClose: () -> Unit) {
 
     suspend fun loadNext() {
         if (loading || exhausted) return
+        if (ui.settings.offlineOnly || !ui.settings.sourceSaavn) {
+            exhausted = true
+            return
+        }
         loading = true
-        val fresh = ui.repository.trendingChunk(
-            chunk, recentIds = ui.store.recentTrackIds(30).toSet(),
-        )
-        // Item 19: content-level dedupe across chunk boundaries too.
+        val recentIds = withContext(Dispatchers.IO) { ui.store.recentTrackIds(30).toSet() }
+        val fresh = ui.repository.trendingChunk(chunk, recentIds = recentIds)
         tracks = com.sonora.audio.data.SonoraLogic.appendUniqueSongs(tracks, fresh)
         chunk++
         if (chunk >= ui.repository.trendingChunks()) exhausted = true
@@ -1383,14 +1387,11 @@ private fun TrendingScreen(ui: SonoraUi, onClose: () -> Unit) {
             }
             Column(Modifier.weight(1f)) {
                 Text(
-                    // v1.1.18 (D): the page follows the Home
-                    // suggestion language, like the carousel.
                     "${SonoraLogic.suggestionLanguage(ui.settings.suggestionLanguageKey).label} Trending Songs",
                     color = So.Text, fontWeight = FontWeight.Bold,
                     style = androidx.compose.material3.MaterialTheme.typography.titleLarge,
                 )
                 Text(
-                    // v1.1.9 (brand sweep): neutral source caption.
                     "${tracks.size} songs • Online",
                     color = So.Muted,
                     style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
@@ -1524,23 +1525,28 @@ private fun AllPlaylistsScreen(
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         items(entries, key = { it.first }) { (key, label, lists) ->
-                            Column(
-                                Modifier.animateItem().width(104.dp)
+                            GlassSurface(
+                                modifier = Modifier
+                                    .animateItem()
+                                    .width(120.dp)
                                     .clickable { onOpenCategory(key) },
+                                shape = RoundedCornerShape(So.CardCorner),
                             ) {
-                                ArtworkImage(lists.firstOrNull()?.artworkUri, 104.dp, 12.dp)
-                                Spacer(Modifier.height(6.dp))
-                                Text(
-                                    label, color = So.Text, maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    style = androidx.compose.material3.MaterialTheme.typography.titleSmall,
-                                )
-                                Text(
-                                    if (lists.size == 1) "1 playlist"
-                                    else "${lists.size} playlists",
-                                    color = So.Muted, maxLines = 1,
-                                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
-                                )
+                                Column(Modifier.padding(8.dp)) {
+                                    ArtworkImage(lists.firstOrNull()?.artworkUri, 104.dp, 10.dp)
+                                    Spacer(Modifier.height(6.dp))
+                                    Text(
+                                        label, color = So.Text, maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = androidx.compose.material3.MaterialTheme.typography.titleSmall,
+                                    )
+                                    Text(
+                                        if (lists.size == 1) "1 playlist"
+                                        else "${lists.size} playlists",
+                                        color = So.Muted, maxLines = 1,
+                                        style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                                    )
+                                }
                             }
                         }
                     }
@@ -1551,10 +1557,6 @@ private fun AllPlaylistsScreen(
     }
 }
 
-/**
- * v1.1.10 (user order): one mood's playlists page — the same grid
- * page as the movie-playlists See all, titled by the mood.
- */
 @Composable
 private fun MoodPlaylistsScreen(
     moodLabel: String,
@@ -1572,13 +1574,6 @@ private fun MoodPlaylistsScreen(
     )
 }
 
-/**
- * The shared playlist grid page behind both v1.1.10 See-all
- * surfaces: two-column cards (cover, name, artist, "N songs •
- * Online"), So tokens only, themed background from the Scaffold
- * behind it, single-line ellipsised captions. Tap a card → the
- * playlist's detail (the caller's onOpenPlaylist → ui.onAlbum).
- */
 @Composable
 private fun PlaylistGridPage(
     title: String,
@@ -1620,11 +1615,6 @@ private fun PlaylistGridPage(
             )
             return@Column
         }
-        // v1.1.11 (ITEM 1): the shared GridSpec geometry — symmetric
-        // page padding, even gutters, and artwork that FILLS its
-        // cell (ArtworkImageFill). The v1.1.10 page used a fixed
-        // 160 dp artwork inside ~184 dp cells, which read as the
-        // whole grid shifted left.
         androidx.compose.foundation.lazy.grid.LazyVerticalGrid(
             columns = androidx.compose.foundation.lazy.grid.GridCells.Fixed(So.gridColumns),
             contentPadding = PaddingValues(GridSpec.PagePadding),
@@ -1633,62 +1623,74 @@ private fun PlaylistGridPage(
             modifier = Modifier.fillMaxSize(),
         ) {
             items(playlists, key = { it.key }) { album ->
-                Column(Modifier.fillMaxWidth().clickable { onOpenPlaylist(album) }) {
-                    ArtworkImageFill(album.artworkUri, 12.dp)
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        album.name, color = So.Text, maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        style = androidx.compose.material3.MaterialTheme.typography.titleMedium,
-                    )
-                    Text(
-                        album.artist, color = So.Muted, maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
-                    )
-                    Text(
-                        "${album.trackCount} songs • " +
-                            SonoraLogic.sourceDisplayName(album.sourceType),
-                        color = So.Muted, maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
-                    )
+                GlassSurface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onOpenPlaylist(album) },
+                    shape = RoundedCornerShape(So.CardCorner),
+                ) {
+                    Column(Modifier.padding(8.dp)) {
+                        ArtworkImageFill(album.artworkUri, 10.dp)
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            album.name, color = So.Text, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = androidx.compose.material3.MaterialTheme.typography.titleSmall,
+                        )
+                        Text(
+                            album.artist, color = So.Muted, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                        )
+                        Text(
+                            "${album.trackCount} songs • " +
+                                SonoraLogic.sourceDisplayName(album.sourceType),
+                            color = So.Muted, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                        )
+                    }
                 }
             }
         }
     }
 }
 
-/**
- * v1.1.34: Home Movies rail card — poster, movie name,
- * "year · N songs" (year omitted when unknown). Same black/gold
- * card language as the other Home rails.
- */
 @Composable
 private fun MovieCarousel(
     movies: List<com.sonora.audio.data.AlbumInfo>,
     onOpen: (com.sonora.audio.data.AlbumInfo) -> Unit,
 ) {
+    val haptic = rememberProHaptic()
     LazyRow(
         contentPadding = PaddingValues(horizontal = 16.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         items(movies, key = { it.key }) { movie ->
-            Column(
-                Modifier.animateItem().width(140.dp).clickable { onOpen(movie) },
+            GlassSurface(
+                modifier = Modifier
+                    .animateItem()
+                    .width(148.dp)
+                    .clickable {
+                        haptic(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                        onOpen(movie)
+                    },
+                shape = RoundedCornerShape(So.CardCorner),
             ) {
-                ArtworkImage(movie.artworkUri, 140.dp, 12.dp)
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    movie.name, color = So.Text, maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    style = androidx.compose.material3.MaterialTheme.typography.titleMedium,
-                )
-                Text(
-                    movieMetaLine(movie),
-                    color = So.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
-                )
+                Column(Modifier.padding(8.dp)) {
+                    ArtworkImage(movie.artworkUri, 132.dp, 10.dp)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        movie.name, color = So.Text, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = androidx.compose.material3.MaterialTheme.typography.titleSmall,
+                    )
+                    Text(
+                        movieMetaLine(movie),
+                        color = So.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                    )
+                }
             }
         }
     }
@@ -1698,18 +1700,9 @@ private fun MovieCarousel(
 private fun movieMetaLine(movie: com.sonora.audio.data.AlbumInfo): String {
     val songs = if (movie.trackCount == 1) "1 song" else "${movie.trackCount} songs"
     val base = if (movie.year > 0) "${movie.year} · $songs" else songs
-    // v1.1.36: private singles are labelled, never mixed as movies.
     return if (movie.isPrivate) "Private · $base" else base
 }
 
-/**
- * v1.1.34: Movies page — full movie list as a clear grid grouped
- * by release year, newest first ("2026 · New Releases", 2025,
- * ...; unknown year last under "More movies"). In-page movie-name
- * search, pull-to-refresh, language follows the Home chip (the
- * feed holder's list is the seed; a refresh refetches). Tap a
- * movie -> its playlist (album detail: Play All / Shuffle / songs).
- */
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 private fun MoviesScreen(
@@ -1727,6 +1720,12 @@ private fun MoviesScreen(
     var query by rememberSaveable { mutableStateOf("") }
     var reloadToken by remember { mutableIntStateOf(0) }
     LaunchedEffect(reloadToken) {
+        if (ui.settings.offlineOnly || !ui.settings.sourceSaavn) {
+            if (movies == null) movies = emptyList()
+            loading = false
+            refreshing = false
+            return@LaunchedEffect
+        }
         if (reloadToken == 0 && initial != null) return@LaunchedEffect
         if (reloadToken == 0) loading = true
         val result = ui.repository.movies()
@@ -1762,26 +1761,44 @@ private fun MoviesScreen(
                 )
             }
         }
-        OutlinedTextField(
-            value = query,
-            onValueChange = { query = it },
-            placeholder = {
-                Text(
-                    "Search movie name", maxLines = 1, softWrap = false,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            },
-            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = "Search movies") },
-            trailingIcon = {
-                if (query.isNotEmpty()) {
-                    IconButton(onClick = { query = "" }) {
-                        Icon(Icons.Filled.Clear, contentDescription = "Clear search")
+        GlassSurface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            shape = RoundedCornerShape(So.CardCorner),
+            strong = true,
+        ) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = {
+                    Text(
+                        "Search movie name",
+                        color = So.Muted,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = "Search movies", tint = So.Accent) },
+                trailingIcon = {
+                    if (query.isNotEmpty()) {
+                        IconButton(onClick = { query = "" }) {
+                            Icon(Icons.Filled.Clear, contentDescription = "Clear search", tint = So.Muted)
+                        }
                     }
-                }
-            },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-        )
+                },
+                singleLine = true,
+                colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = androidx.compose.ui.graphics.Color.Transparent,
+                    unfocusedBorderColor = androidx.compose.ui.graphics.Color.Transparent,
+                    focusedTextColor = So.Text,
+                    unfocusedTextColor = So.Text,
+                    cursorColor = So.Accent,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
         when {
             loading && movies == null -> ShimmerList(5)
             movies.isNullOrEmpty() -> Text(
@@ -1813,7 +1830,7 @@ private fun MoviesScreen(
                         androidx.compose.material3.pulltorefresh.PullToRefreshDefaults.Indicator(
                             state = pullState,
                             isRefreshing = refreshing,
-                            containerColor = So.Elevated,
+                            containerColor = So.SurfaceGlassStrong,
                             color = So.Accent,
                             modifier = Modifier.align(
                                 androidx.compose.ui.Alignment.TopCenter,

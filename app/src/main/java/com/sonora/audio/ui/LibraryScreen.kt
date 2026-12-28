@@ -1,5 +1,6 @@
 package com.sonora.audio.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -14,15 +15,26 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -36,7 +48,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.blur
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -48,33 +62,12 @@ import com.sonora.audio.data.SonoraLogic
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-/**
- * v1.1.10 (user order): Library is restructured to exactly TWO
- * sections — Songs and Offline. The old six-category pager
- * (Playlists / Albums / Artists / Songs / Offline / Folders) is
- * gone: playlists live on Home "Your playlists" and in
- * Add-to-Playlist; album/artist detail screens remain reachable
- * from Search and track options. Both sections list A→Z by title
- * (SonoraLogic.sortForLibrary — the one fixed order), and the
- * in-page filter works across the Songs list. The whole Library
- * exists only while the local source is ON (MainActivity removes
- * the bottom-nav tab when it is OFF).
- */
 @Composable
 fun LibraryScreen(ui: SonoraUi, resetToken: Int = 0) {
-    // 0 = Songs, 1 = Offline. v1.1.22: opens on the user's start
-    // section (Settings → Appearance → Library opens on).
     var section by rememberSaveable {
         mutableIntStateOf(SonoraLogic.libraryStartSection(ui.settings.libraryStartSection))
     }
     var filter by rememberSaveable { mutableStateOf("") }
-    // v1.1.10 (ITEM 1 — central nav reset): a bottom-nav RE-TAP on
-    // Library returns it to its root — Songs section, filter cleared.
-    // v1.1.13: guarded by the last token this composition has SEEN
-    // (initialised to the current token) — the v1.1.10 `> 0` guard
-    // re-fired on every fresh composition entry once the token had
-    // ever bumped (e.g. returning from a detail page), silently
-    // resetting the section/filter without any nav tap.
     var lastResetSeen by rememberSaveable { mutableIntStateOf(resetToken) }
     androidx.compose.runtime.LaunchedEffect(resetToken) {
         if (resetToken > lastResetSeen) {
@@ -83,8 +76,8 @@ fun LibraryScreen(ui: SonoraUi, resetToken: Int = 0) {
             filter = ""
         }
     }
-    // v1.1.31: library sort options (A-Z / Recent / Duration / Artist).
     var sortMode by rememberSaveable { mutableStateOf(ui.settings.librarySort) }
+    val haptic = rememberProHaptic()
     val songs = remember(filter, ui.localTracks, sortMode) {
         val filtered = if (filter.isBlank()) {
             ui.localTracks
@@ -97,38 +90,71 @@ fun LibraryScreen(ui: SonoraUi, resetToken: Int = 0) {
     }
 
     Column(Modifier.fillMaxSize()) {
-        // Two-section header in the app's chip language (So tokens).
         Row(
-            Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            LibrarySectionChip(section == 0, "Songs") { section = 0 }
-            LibrarySectionChip(section == 1, "Offline") { section = 1 }
+            LibrarySectionChip(section == 0, "Songs") {
+                haptic(HapticFeedbackType.TextHandleMove)
+                section = 0
+            }
+            LibrarySectionChip(section == 1, "Offline") {
+                haptic(HapticFeedbackType.TextHandleMove)
+                section = 1
+            }
         }
         if (section == 0) {
-            OutlinedTextField(
-                value = filter,
-                onValueChange = { filter = it },
-                // v1.1.9: placeholder can never wrap (input sweep).
-                placeholder = {
-                    Text(
-                        "Filter songs", maxLines = 1, softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
+            GlassSurface(
+                modifier = Modifier
+                    .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 4.dp),
-            )
-            Row(
-                Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                shape = RoundedCornerShape(So.CardCorner),
+                strong = true,
+            ) {
+                OutlinedTextField(
+                    value = filter,
+                    onValueChange = { filter = it },
+                    placeholder = {
+                        Text(
+                            "Filter songs",
+                            color = So.Muted,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, tint = So.Accent) },
+                    trailingIcon = {
+                        if (filter.isNotEmpty()) {
+                            IconButton(onClick = { filter = "" }) {
+                                Icon(Icons.Filled.Clear, contentDescription = "Clear filter", tint = So.Muted)
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = Color.Transparent,
+                        unfocusedBorderColor = Color.Transparent,
+                        focusedTextColor = So.Text,
+                        unfocusedTextColor = So.Text,
+                        cursorColor = So.Accent,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                listOf(
-                    "az" to "A-Z", "recent" to "Recent",
-                    "duration" to "Duration", "artist" to "Artist",
-                ).forEach { (mode, label) ->
+                items(
+                    listOf(
+                        "az" to "A-Z", "recent" to "Recent",
+                        "duration" to "Duration", "artist" to "Artist",
+                    ),
+                    key = { it.first },
+                ) { (mode, label) ->
                     LibrarySectionChip(sortMode == mode, label) {
+                        haptic(HapticFeedbackType.TextHandleMove)
                         sortMode = mode
                         ui.settings.librarySort = mode
                     }
@@ -143,12 +169,22 @@ fun LibraryScreen(ui: SonoraUi, resetToken: Int = 0) {
 
 @Composable
 private fun LibrarySectionChip(selected: Boolean, label: String, onClick: () -> Unit) {
-    androidx.compose.material3.FilterChip(
+    FilterChip(
         selected = selected,
         onClick = onClick,
         label = { Text(label, maxLines = 1, softWrap = false) },
-        colors = androidx.compose.material3.FilterChipDefaults.filterChipColors(
-            selectedContainerColor = So.Accent, selectedLabelColor = So.OnAccent,
+        shape = RoundedCornerShape(50),
+        border = FilterChipDefaults.filterChipBorder(
+            enabled = true,
+            selected = selected,
+            borderColor = So.GlassBorder,
+            selectedBorderColor = So.Accent,
+        ),
+        colors = FilterChipDefaults.filterChipColors(
+            containerColor = So.SurfaceGlass,
+            labelColor = So.Text,
+            selectedContainerColor = So.Accent,
+            selectedLabelColor = So.OnAccent,
         ),
     )
 }
@@ -230,19 +266,49 @@ private fun OfflineTab(ui: SonoraUi) {
             ui.resolve(downloading.map { it.trackId }).associateBy { it.id }
         }
     }
+    var confirmClear by rememberSaveable { mutableStateOf(false) }
+    val haptic = rememberProHaptic()
+    if (confirmClear) {
+        AlertDialog(
+            onDismissRequest = { confirmClear = false },
+            containerColor = So.Surface,
+            titleContentColor = So.Text,
+            textContentColor = So.Muted,
+            title = { Text("Remove all downloads?") },
+            text = { Text("Deletes ${done.size} downloaded song(s) (${formatBytes(totalBytes)}) from Music/Sonora.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    haptic(HapticFeedbackType.LongPress)
+                    ui.cache.clearAll()
+                    ui.onChanged()
+                    confirmClear = false
+                }) { Text("Clear all", color = So.Error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClear = false }) { Text("Cancel", color = So.Muted) }
+            },
+        )
+    }
     LazyColumn(Modifier.fillMaxSize(), state = listState) {
         item {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            GlassSectionCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                contentPadding = 12.dp,
             ) {
-                Text(
-                    "${done.size} downloaded • ${formatBytes(totalBytes)}",
-                    color = So.Muted, modifier = Modifier.weight(1f),
-                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
-                )
-                TextButton(onClick = { ui.cache.clearAll(); ui.onChanged() }) {
-                    Text("Clear all", color = So.Error)
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "${done.size} downloaded • ${formatBytes(totalBytes)}",
+                        color = So.Muted, modifier = Modifier.weight(1f),
+                        style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                    )
+                    TextButton(onClick = { confirmClear = true }) {
+                        Text("Clear all", color = So.Error)
+                    }
                 }
             }
         }
@@ -355,12 +421,21 @@ fun AlbumDetailScreen(ui: SonoraUi, album: AlbumInfo, tracks: List<com.sonora.au
                     Modifier.fillMaxWidth().padding(16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
+                    val haptic = rememberProHaptic()
                     Row(Modifier.fillMaxWidth()) {
-                        IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
-                            Icon(
-                                Icons.Filled.ArrowBack,
-                                contentDescription = "Back", tint = So.Text,
-                            )
+                        GlassSurface(shape = CircleShape, strong = true) {
+                            IconButton(
+                                onClick = {
+                                    haptic(HapticFeedbackType.TextHandleMove)
+                                    onBack()
+                                },
+                                modifier = Modifier.size(44.dp),
+                            ) {
+                                Icon(
+                                    Icons.Filled.ArrowBack,
+                                    contentDescription = "Back", tint = So.Text,
+                                )
+                            }
                         }
                     }
                     ArtworkImage(album.artworkUri, 200.dp, 16.dp)
@@ -370,11 +445,7 @@ fun AlbumDetailScreen(ui: SonoraUi, album: AlbumInfo, tracks: List<com.sonora.au
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Text(album.artist, color = So.Muted)
                     val formats = tracks.map { it.codecLabel }.distinct().joinToString(", ")
-                    // v1.1.3 (item 9): prefer the loaded count; fall back
-                    // to the count the catalog metadata states for the
-                    // card instead of ever deriving a misleading 0.
                     val shownCount = if (tracks.isNotEmpty()) tracks.size else album.trackCount
-                    // v1.1.34: movie playlist meta — year · songs · language.
                     Text(
                         buildString {
                             if (album.year > 0) append("${album.year} • ")
@@ -397,20 +468,27 @@ fun AlbumDetailScreen(ui: SonoraUi, album: AlbumInfo, tracks: List<com.sonora.au
                         androidx.compose.material3.Button(
                             onClick = {
                                 if (tracks.isNotEmpty()) {
+                                    haptic(HapticFeedbackType.TextHandleMove)
                                     ui.onPlayContext(tracks, 0, album.name)
                                 }
                             },
-                            colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                            colors = ButtonDefaults.buttonColors(
                                 containerColor = So.Accent, contentColor = So.OnAccent,
                             ),
                         ) { Text("▶ Play All") }
-                        androidx.compose.material3.OutlinedButton(
+                        OutlinedButton(
                             onClick = {
                                 if (tracks.isNotEmpty()) {
+                                    haptic(HapticFeedbackType.TextHandleMove)
                                     val shuffled = tracks.shuffled()
                                     ui.onPlay(shuffled, 0)
                                 }
                             },
+                            border = BorderStroke(1.dp, So.GlassBorder),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = So.SurfaceGlass,
+                                contentColor = So.Text,
+                            ),
                         ) { Text("Shuffle", color = So.Text) }
                     }
                 }
@@ -437,31 +515,67 @@ fun ArtistDetailScreen(ui: SonoraUi, artist: ArtistInfo, tracks: List<com.sonora
     val (currentId, playingNow) = ui.playingState()
     val pendingId = ui.pendingState()
     val dominant = rememberDominantColor(artist.artworkUri)
+    val haptic = rememberProHaptic()
     LazyColumn(Modifier.fillMaxSize().screenEnter()) {
         item {
             Column(
                 Modifier.fillMaxWidth()
                     .background(
                         androidx.compose.ui.graphics.Brush.verticalGradient(
-                            listOf(dominant.copy(alpha = 0.55f), So.Background),
+                            listOf(dominant.copy(alpha = 0.55f), Color.Transparent),
                         ),
                     )
                     .padding(16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
+                Row(Modifier.fillMaxWidth()) {
+                    GlassSurface(shape = CircleShape, strong = true) {
+                        IconButton(
+                            onClick = {
+                                haptic(HapticFeedbackType.TextHandleMove)
+                                onBack()
+                            },
+                            modifier = Modifier.size(44.dp),
+                        ) {
+                            Icon(Icons.Filled.ArrowBack, contentDescription = "Back", tint = So.Text)
+                        }
+                    }
+                }
                 ArtworkImage(artist.artworkUri, 140.dp, 70.dp)
                 Spacer(Modifier.height(12.dp))
-                Text(artist.name, color = So.Text, style = androidx.compose.material3.MaterialTheme.typography.headlineSmall,
-                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(
+                    artist.name, color = So.Text,
+                    style = androidx.compose.material3.MaterialTheme.typography.headlineSmall,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis,
+                )
                 Text("${tracks.size} track(s)", color = So.Muted)
+                Spacer(Modifier.height(12.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    TextButton(onClick = { if (tracks.isNotEmpty()) ui.onPlay(tracks, 0) }) {
-                        Text("Play all", color = So.Accent)
-                    }
-                    TextButton(onClick = {
-                        if (tracks.isNotEmpty()) ui.onPlay(tracks.shuffled(), 0)
-                    }) { Text("Shuffle", color = So.Accent) }
-                    TextButton(onClick = onBack) { Text("Back", color = So.Muted) }
+                    androidx.compose.material3.Button(
+                        onClick = {
+                            if (tracks.isNotEmpty()) {
+                                haptic(HapticFeedbackType.TextHandleMove)
+                                ui.onPlay(tracks, 0)
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = So.Accent, contentColor = So.OnAccent,
+                        ),
+                    ) { Text("▶ Play All") }
+                    OutlinedButton(
+                        onClick = {
+                            if (tracks.isNotEmpty()) {
+                                haptic(HapticFeedbackType.TextHandleMove)
+                                ui.onPlay(tracks.shuffled(), 0)
+                            }
+                        },
+                        border = BorderStroke(1.dp, So.GlassBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = So.SurfaceGlass,
+                            contentColor = So.Text,
+                        ),
+                    ) { Text("Shuffle", color = So.Text) }
                 }
             }
         }
@@ -480,18 +594,6 @@ fun ArtistDetailScreen(ui: SonoraUi, artist: ArtistInfo, tracks: List<com.sonora
     }
 }
 
-/**
- * Playlist detail with remove-from-playlist.
- * v1.1.9 restyle: this page was plain next to the online detail
- * screens — it now uses the SAME design language as
- * [AlbumDetailScreen]: blurred cover backdrop (first track's art;
- * dominant-colour gradient fallback), centred 200 dp cover, name
- * in headlineSmall Bold, count/formats caption, a proper accent
- * "▶ Play all" Button + Shuffle OutlinedButton, and the themed
- * TrackRows. A pencil action at the TOP RIGHT opens the shared
- * RenamePlaylistDialog. The remove-from-playlist affordance on
- * each row is preserved exactly.
- */
 @Composable
 fun PlaylistDetailScreen(ui: SonoraUi, playlist: PlaylistInfo, tracks: List<com.sonora.audio.data.AudioTrack>, onBack: () -> Unit) {
     val (currentId, playingNow) = ui.playingState()
@@ -500,6 +602,7 @@ fun PlaylistDetailScreen(ui: SonoraUi, playlist: PlaylistInfo, tracks: List<com.
     val coverUri = tracks.firstOrNull()?.artworkUri
     val dominant = rememberDominantColor(coverUri)
     val backdrop = rememberArtwork(coverUri)
+    val haptic = rememberProHaptic()
     if (renameOpen) {
         RenamePlaylistDialog(
             ui = ui,
@@ -512,7 +615,6 @@ fun PlaylistDetailScreen(ui: SonoraUi, playlist: PlaylistInfo, tracks: List<com.
     LazyColumn(Modifier.fillMaxSize().screenEnter()) {
         item {
             Box(Modifier.fillMaxWidth()) {
-                // Blurred cover backdrop (falls back to the palette tint).
                 if (backdrop != null) {
                     androidx.compose.foundation.Image(
                         bitmap = backdrop.asImageBitmap(),
@@ -542,22 +644,31 @@ fun PlaylistDetailScreen(ui: SonoraUi, playlist: PlaylistInfo, tracks: List<com.
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Row(Modifier.fillMaxWidth()) {
-                        IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
-                            Icon(
-                                Icons.Filled.ArrowBack,
-                                contentDescription = "Back", tint = So.Text,
-                            )
+                        GlassSurface(shape = CircleShape, strong = true) {
+                            IconButton(
+                                onClick = {
+                                    haptic(HapticFeedbackType.TextHandleMove)
+                                    onBack()
+                                },
+                                modifier = Modifier.size(44.dp),
+                            ) {
+                                Icon(
+                                    Icons.Filled.ArrowBack,
+                                    contentDescription = "Back", tint = So.Text,
+                                )
+                            }
                         }
                         Spacer(Modifier.weight(1f))
-                        // v1.1.9: rename affordance, top right.
-                        IconButton(
-                            onClick = { renameOpen = true },
-                            modifier = Modifier.size(48.dp),
-                        ) {
-                            Icon(
-                                Icons.Filled.Edit,
-                                contentDescription = "Rename playlist", tint = So.Text,
-                            )
+                        GlassSurface(shape = CircleShape, strong = true) {
+                            IconButton(
+                                onClick = { renameOpen = true },
+                                modifier = Modifier.size(44.dp),
+                            ) {
+                                Icon(
+                                    Icons.Filled.Edit,
+                                    contentDescription = "Rename playlist", tint = So.Text,
+                                )
+                            }
                         }
                     }
                     ArtworkImage(coverUri, 200.dp, 16.dp)
@@ -578,17 +689,28 @@ fun PlaylistDetailScreen(ui: SonoraUi, playlist: PlaylistInfo, tracks: List<com.
                     Spacer(Modifier.height(12.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         androidx.compose.material3.Button(
-                            onClick = { if (tracks.isNotEmpty()) ui.onPlay(tracks, 0) },
-                            colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                            onClick = {
+                                if (tracks.isNotEmpty()) {
+                                    haptic(HapticFeedbackType.TextHandleMove)
+                                    ui.onPlay(tracks, 0)
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(
                                 containerColor = So.Accent, contentColor = So.OnAccent,
                             ),
                         ) { Text("▶ Play all") }
-                        androidx.compose.material3.OutlinedButton(
+                        OutlinedButton(
                             onClick = {
                                 if (tracks.isNotEmpty()) {
+                                    haptic(HapticFeedbackType.TextHandleMove)
                                     ui.onPlay(tracks.shuffled(), 0)
                                 }
                             },
+                            border = BorderStroke(1.dp, So.GlassBorder),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = So.SurfaceGlass,
+                                contentColor = So.Text,
+                            ),
                         ) { Text("Shuffle", color = So.Text) }
                     }
                 }

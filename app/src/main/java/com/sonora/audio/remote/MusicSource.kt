@@ -40,7 +40,13 @@ interface MusicSource {
  * compiler plugin — see README deviations).
  */
 object Http {
+    private const val MAX_JSON_BODY_BYTES = 6L * 1024L * 1024L
+
     val client: OkHttpClient = OkHttpClient.Builder()
+        .dispatcher(okhttp3.Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 12
+        })
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .callTimeout(20, TimeUnit.SECONDS)
@@ -48,17 +54,38 @@ object Http {
         .followSslRedirects(true)
         .build()
 
+    private fun clientForTimeout(timeoutSec: Long): OkHttpClient =
+        if (timeoutSec == 20L) client else client.newBuilder()
+            .callTimeout(timeoutSec, TimeUnit.SECONDS).build()
+
+    private fun readBodyLimited(resp: okhttp3.Response): String? {
+        if (!resp.isSuccessful) return null
+        val body: okhttp3.ResponseBody? = resp.body
+        if (body == null) return null
+        if (body.contentLength() > MAX_JSON_BODY_BYTES) return null
+        return body.byteStream().use { input ->
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0L
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > MAX_JSON_BODY_BYTES) return null
+                out.write(buf, 0, n)
+            }
+            out.toString(Charsets.UTF_8.name())
+        }
+    }
+
     /** GET returning the body, or null on any failure (never throws). */
     fun get(url: String, timeoutSec: Long = 15): String? {
-        val c = if (timeoutSec == 15L) client else client.newBuilder()
-            .callTimeout(timeoutSec, TimeUnit.SECONDS).build()
+        val c = if (timeoutSec == 15L) client else clientForTimeout(timeoutSec)
         return try {
             val req = Request.Builder().url(url)
-                .header("User-Agent", "SonoraPro/1.1 (Android)")
+                .header("User-Agent", "SonoraPro/1.2 (Android)")
                 .build()
-            c.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) null else resp.body?.string()
-            }
+            c.newCall(req).execute().use { resp -> readBodyLimited(resp) }
         } catch (_: Throwable) {
             null
         }
@@ -68,10 +95,10 @@ object Http {
     fun getWithCode(url: String): Pair<Int, String?> {
         return try {
             val req = Request.Builder().url(url)
-                .header("User-Agent", "SonoraPro/1.1 (Android)")
+                .header("User-Agent", "SonoraPro/1.2 (Android)")
                 .build()
             client.newCall(req).execute().use { resp ->
-                resp.code to (if (resp.isSuccessful) resp.body?.string() else null)
+                resp.code to readBodyLimited(resp)
             }
         } catch (_: Throwable) {
             -1 to null
@@ -85,34 +112,43 @@ object Http {
      * writing shared source state) instead of running to its
      * timeout behind the new query.
      */
-    suspend fun getWithCodeCancellable(url: String): Pair<Int, String?> =
-        kotlinx.coroutines.suspendCancellableCoroutine { cont ->
-            val req = Request.Builder().url(url)
-                .header("User-Agent", "SonoraPro/1.1 (Android)")
+    suspend fun getWithCodeCancellable(
+        url: String,
+        timeoutSec: Long = 20L,
+    ): Pair<Int, String?> = kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+        val req = try {
+            Request.Builder().url(url)
+                .header("User-Agent", "SonoraPro/1.2 (Android)")
                 .build()
-            val call = client.newCall(req)
-            cont.invokeOnCancellation { call.cancel() }
-            call.enqueue(object : okhttp3.Callback {
-                override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
-                    if (cont.isActive) cont.resume(-1 to null) { }
-                }
-
-                override fun onResponse(call: okhttp3.Call, resp: okhttp3.Response) {
-                    val result = try {
-                        resp.use {
-                            it.code to (if (it.isSuccessful) it.body?.string() else null)
-                        }
-                    } catch (_: Throwable) {
-                        -1 to null
-                    }
-                    if (cont.isActive) cont.resume(result) { }
-                }
-            })
+        } catch (_: Throwable) {
+            if (cont.isActive) cont.resume(-1 to null) { }
+            return@suspendCancellableCoroutine
         }
+        val call = clientForTimeout(timeoutSec).newCall(req)
+        cont.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : okhttp3.Callback {
+            override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                if (cont.isActive) cont.resume(-1 to null) { }
+            }
+
+            override fun onResponse(call: okhttp3.Call, resp: okhttp3.Response) {
+                if (!cont.isActive) {
+                    try { resp.close() } catch (_: Throwable) {}
+                    return
+                }
+                val result = try {
+                    resp.use { it.code to readBodyLimited(it) }
+                } catch (_: Throwable) {
+                    -1 to null
+                }
+                if (cont.isActive) cont.resume(result) { }
+            }
+        })
+    }
 
     /** Cancellable body GET (null on any failure), for metadata-style fetches. */
-    suspend fun getCancellable(url: String): String? {
-        val (code, body) = getWithCodeCancellable(url)
+    suspend fun getCancellable(url: String, timeoutSec: Long = 20L): String? {
+        val (code, body) = getWithCodeCancellable(url, timeoutSec)
         return if (code in 200..299) body else null
     }
 }

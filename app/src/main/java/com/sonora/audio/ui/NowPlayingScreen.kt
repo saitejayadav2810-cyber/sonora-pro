@@ -1,6 +1,9 @@
 package com.sonora.audio.ui
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -32,13 +35,13 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Favorite
@@ -48,7 +51,6 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -64,8 +66,8 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -80,6 +82,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -91,6 +94,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.media3.common.Player
+import androidx.palette.graphics.Palette
 import com.sonora.audio.data.AudioTrack
 import com.sonora.audio.data.DspLogic
 import com.sonora.audio.data.SonoraLogic
@@ -103,41 +107,6 @@ import kotlinx.coroutines.withContext
 import kotlin.math.cos
 import kotlin.math.sin
 
-/**
- * Now Playing — v1.1.8 rebuild to the user-locked "C3c" design
- * (mock: sonora-player-clean-mock/c3c-player.png): edge-bleed
- * artwork over the top ~49% of the screen with the NOW PLAYING
- * header overlaid and a soft fade at its bottom edge; BELOW it,
- * everything centred and quiet — title / artist / album, a single
- * pill quality chip, a thin seek line with the times under its
- * ends, the transport row with a SMALL frosted-glass play/pause
- * button (62 dp, translucent, thin light border) carrying a soft
- * breathing pulse while playing, a quiet action row — Like / EQ /
- * Queue / Info ONLY — and an outlined full-width
- * "＋ Add to Playlist" button under it.
- *
- * Standing user orders baked in: NO Speed, NO Timer and NO pro
- * features (spectrum / meters / A-B / pitch / mono / route / RG)
- * on this screen — their engine code stays dormant elsewhere;
- * NO standalone Lyrics button and no lyrics surface in the
- * player at all. v1.1.14 added the shuffle-twist / repeat-spin
- * tap animations (kept). v1.1.15 gave the title a plain
- * end-ellipsis instead of the marquee. v1.1.17 REMOVES the
- * karaoke mic button and the karaoke lyrics band entirely —
- * the feature is deleted end-to-end (benchmark verdict:
- * 30-second separation is impossible on this hardware class;
- * the user's standing rule ordered removal). v1.1.22 puts the
- * Download icon at that same right-end spot: the quality chip
- * stays centred, the icon stays quiet, and its thin progress
- * line speaks the seek line's language.
- * Behaviours are the
- * v1.1.4 ones, unchanged: artwork swipe from ABSOLUTE pointer
- * positions (left = next, right = previous item, no restart
- * detour), direction-aware artwork slide, scrub-on-release seek,
- * like state, queue / EQ / info navigation, status-bar insets,
- * both themes. Spec bug rule 1: the 250 ms progress flow is
- * collected ONLY inside [SeekBarSection].
- */
 @Composable
 fun NowPlayingScreen(
     ui: SonoraUi,
@@ -157,38 +126,30 @@ fun NowPlayingScreen(
     val track = queue.getOrNull(index)
 
     if (track == null) {
-        EmptyErrorState(
-            title = "Nothing playing",
-            message = "Pick a track from your library to start listening.",
-            actionLabel = "Close",
-            onAction = onCollapse,
-        )
+        AmbientGlowBackdrop(Modifier.fillMaxSize()) {
+            EmptyErrorState(
+                title = "Nothing playing",
+                message = "Pick a track from your library to start listening.",
+                actionLabel = "Close",
+                onAction = onCollapse,
+                modifier = Modifier.align(Alignment.Center),
+            )
+        }
         return
     }
 
     val isFavorite = track.id in ui.favorites
     val bitPerfect by com.sonora.audio.player.DspRuntime.bitPerfectActive.collectAsState()
+    val haptic = rememberProHaptic()
+    val animationsOn = rememberAnimationsEnabled()
+    val context = LocalContext.current
 
-    // v1.1.14: shuffle twist / repeat spin, fired ONLY from the
-    // transport tap handlers. System animator scale 0 = instant
-    // (the values are simply never animated).
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val animationsOn = remember {
-        android.provider.Settings.Global.getFloat(
-            context.contentResolver,
-            android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
-            1f,
-        ) != 0f
-    }
     val shuffleTwist = remember { Animatable(0f) }
     val repeatSpin = remember { Animatable(0f) }
 
-    // v1.1.22: Download icon at the former karaoke mic spot (right
-    // end of the quality-chip row). State comes from the real
-    // download engine: cached checks run on IO, progress comes
-    // from CacheManager's flow, and a Wi-Fi-blocked tap leaves a
-    // visible waiting state instead of failing silently.
-    val downloadMotionMs = SonoraLogic.motionDurations(So.motionMode, animationsOn).enterMs
+    val downloadMotionMs = if (animationsOn) {
+        SonoraLogic.motionDurations(So.motionMode, true).enterMs
+    } else 0
     val downloadProgress by ui.cache.progress.collectAsState()
     var waitingForWifiTrackId by remember { mutableStateOf<String?>(null) }
     val downloadCached by produceState(false, track.id, ui.version, downloadProgress) {
@@ -222,26 +183,27 @@ fun NowPlayingScreen(
         }
     }
 
-    // Artwork slide direction: +1 = forward (next), -1 = back (previous).
     var artDir by remember { mutableIntStateOf(1) }
-    fun goNext() { artDir = 1; controller.next() }
-    // Transport BUTTON: standard behaviour (restart-first rule).
-    fun goPrevious() { artDir = -1; controller.previous() }
-    // Artwork SWIPE (E): straight to the previous item, never a
-    // restart-only detour.
-    fun goPreviousSwipe() { artDir = -1; controller.forcePreviousItem() }
+    fun goNext() {
+        haptic(HapticFeedbackType.TextHandleMove)
+        artDir = 1
+        controller.next()
+    }
+    fun goPrevious() {
+        haptic(HapticFeedbackType.TextHandleMove)
+        artDir = -1
+        controller.previous()
+    }
+    fun goPreviousSwipe() {
+        haptic(HapticFeedbackType.TextHandleMove)
+        artDir = -1
+        controller.forcePreviousItem()
+    }
 
     val animScope = rememberCoroutineScope()
-
-    // Item 9: Like pop + burst. likeAnim runs 0→1 over ~450 ms and
-    // is fired ONLY from the Like tap handler (never from
-    // recomposition); likeBurst selects the pop+burst mapping
-    // (liking) over the subtle shrink mapping (unliking).
     val likeAnim = remember { Animatable(0f) }
     var likeBurst by remember { mutableStateOf(false) }
 
-    // Item 2/4: the big Add to Playlist button opens the redesigned
-    // popup (item 3) for the CURRENT track.
     var showAddToPlaylist by rememberSaveable { mutableStateOf(false) }
     if (showAddToPlaylist) {
         AddToPlaylistDialog(
@@ -252,490 +214,535 @@ fun NowPlayingScreen(
         )
     }
 
-    // Quality chip data: track fields first, live player Format fills
-    // the gaps for streams (real values only — never invented).
     val chipTrack = remember(track, liveFormat) {
         if (track.sampleRateHz > 0) track
         else track.copy(sampleRateHz = liveFormat.sampleRateHz)
     }
 
-    BoxWithConstraints(
-        Modifier
-            .fillMaxSize()
-            .background(So.Background),
+    // Dynamic Palette ambient extraction when Now Playing Backdrop == "dynamic"
+    val bmp = rememberArtwork(track.artworkUri, large = true)
+    val defaultAccent = So.Accent
+    val paletteColor by produceState(initialValue = defaultAccent, bmp, So.nowPlayingBackdrop) {
+        value = if (So.nowPlayingBackdrop == "dynamic" && bmp != null) {
+            withContext(Dispatchers.Default) {
+                runCatching {
+                    val p = Palette.from(bmp).maximumColorCount(12).generate()
+                    val rgb = p.getVibrantColor(p.getMutedColor(0))
+                    if (rgb != 0) Color(rgb) else defaultAccent
+                }.getOrDefault(defaultAccent)
+            }
+        } else {
+            defaultAccent
+        }
+    }
+    val ambientGlowColor by animateColorAsState(
+        targetValue = if (So.nowPlayingBackdrop == "minimal") So.Background else paletteColor,
+        animationSpec = tween(if (animationsOn) 450 else 0),
+        label = "npGlow",
+    )
+
+    val rootMod = if (So.nowPlayingBackdrop == "minimal") {
+        Modifier.fillMaxSize().background(So.Background)
+    } else {
+        Modifier.fillMaxSize()
+    }
+
+    AmbientGlowBackdrop(
+        modifier = rootMod,
+        glowColor = ambientGlowColor,
+        secondaryColor = if (So.nowPlayingBackdrop == "dynamic") So.Accent else ambientGlowColor,
     ) {
-        // C3c proportion: the artwork zone takes ~49% of the height.
-        val artHeight = maxHeight * 0.49f
-        // Insets: no hand-added bar padding here — since v1.1.10
-        // this screen renders INSIDE the MainActivity Scaffold and
-        // its padding insets the whole screen, so the edge-bleed
-        // artwork starts BELOW the status bar and the transport
-        // ends above the nav bar.
-        Column(Modifier.fillMaxSize()) {
-            // ---------- artwork zone (edge-bleed) ----------
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .height(artHeight)
-                    .pointerInput(track.id, So.artworkSwipeEnabled) {
-                        if (!So.artworkSwipeEnabled) return@pointerInput
-                        // (E) Displacement from ABSOLUTE pointer
-                        // positions — immune to the framework drag
-                        // delta sign that inverted v1.1.3's swipes.
-                        var startX = 0f
-                        var lastX = 0f
-                        detectHorizontalDragGestures(
-                            onDragStart = { offset ->
-                                startX = offset.x
-                                lastX = offset.x
-                            },
-                            onDragEnd = {
-                                when (SonoraLogic.swipeAction(lastX - startX)) {
-                                    SonoraLogic.SwipeAction.NEXT -> goNext()
-                                    SonoraLogic.SwipeAction.PREVIOUS -> goPreviousSwipe()
-                                    SonoraLogic.SwipeAction.NONE -> Unit
-                                }
-                            },
-                        ) { change, _ -> lastX = change.position.x }
-                    },
-            ) {
-                AnimatedContent(
-                    targetState = track,
-                    transitionSpec = {
-                        (slideInHorizontally(tween(250)) { w -> artDir * w } + fadeIn(tween(250))) togetherWith
-                            (slideOutHorizontally(tween(250)) { w -> -artDir * w } + fadeOut(tween(200)))
-                    },
-                    label = "artworkSlide",
-                    modifier = Modifier.fillMaxSize(),
-                ) { shownTrack ->
-                    ArtworkFill(shownTrack.artworkUri, shownTrack.album)
-                }
-                // Soft fade: artwork melts into the themed background.
-                Box(
-                    Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .height(120.dp)
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color.Transparent, So.Background),
-                            ),
-                        ),
-                )
-                // Top scrim so the overlaid header stays readable
-                // over any artwork, in Dark and Light alike.
-                Box(
-                    Modifier
-                        .align(Alignment.TopCenter)
-                        .fillMaxWidth()
-                        .height(100.dp)
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color.Black.copy(alpha = 0.45f), Color.Transparent),
-                            ),
-                        ),
-                )
-                // Header overlaid on the artwork (mock C3c).
-                Row(
-                    Modifier
-                        .align(Alignment.TopCenter)
-                        .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconButton(onClick = onCollapse, modifier = Modifier.size(48.dp)) {
-                        Icon(
-                            Icons.Filled.KeyboardArrowDown,
-                            contentDescription = "Collapse now playing",
-                            tint = Color.White,
-                        )
-                    }
-                    Column(
-                        Modifier.weight(1f),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Text(
-                            "NOW PLAYING",
-                            color = Color.White.copy(alpha = 0.85f),
-                            style = MaterialTheme.typography.labelSmall,
-                            letterSpacing = 2.sp,
-                        )
-                        Text(
-                            // v1.1.9 (brand sweep): neutral source
-                            // name — "Online • <album>", never the
-                            // catalog's brand.
-                            SonoraLogic.sourceDisplayName(track.sourceType) +
-                                " • " + track.album,
-                            color = Color.White, maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                    IconButton(onClick = { onOptions(track) }, modifier = Modifier.size(48.dp)) {
-                        Icon(
-                            Icons.Filled.MoreVert,
-                            contentDescription = "Track options", tint = Color.White,
-                        )
-                    }
-                }
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val compactHeight = maxHeight < 620.dp
+            val artHeight = (maxHeight * 0.45f).coerceIn(190.dp, 400.dp)
+            val contentColModifier = if (compactHeight) {
+                Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+            } else {
+                Modifier.fillMaxSize()
             }
 
-            // ---------- body: centred and quiet (mock C3c) ----------
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .padding(horizontal = 24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Spacer(Modifier.height(4.dp))
-                // v1.1.15 (Workstream A): the title block is TEXT
-                // ONLY — no control overlays it anymore. Title,
-                // artist and album each take the full row width
-                // with a clean end-ellipsis (the v1.1.14 marquee
-                // title and the mic at the block's right edge are
-                // gone: long artists ran under the mic and clipped).
-                Column(
-                    Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
+            Column(contentColModifier) {
+                // ---------- artwork zone (edge-bleed) ----------
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(artHeight)
+                        .pointerInput(track.id, So.artworkSwipeEnabled) {
+                            if (!So.artworkSwipeEnabled) return@pointerInput
+                            var startX = 0f
+                            var lastX = 0f
+                            detectHorizontalDragGestures(
+                                onDragStart = { offset ->
+                                    startX = offset.x
+                                    lastX = offset.x
+                                },
+                                onDragEnd = {
+                                    when (SonoraLogic.swipeAction(lastX - startX)) {
+                                        SonoraLogic.SwipeAction.NEXT -> goNext()
+                                        SonoraLogic.SwipeAction.PREVIOUS -> goPreviousSwipe()
+                                        SonoraLogic.SwipeAction.NONE -> Unit
+                                    }
+                                },
+                            ) { change, _ -> lastX = change.position.x }
+                        },
                 ) {
-                    Text(
-                        track.title,
-                        color = So.Text,
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth(),
+                    AnimatedContent(
+                        targetState = track,
+                        transitionSpec = {
+                            if (animationsOn) {
+                                (slideInHorizontally(tween(250)) { w -> artDir * w } + fadeIn(tween(250))) togetherWith
+                                    (slideOutHorizontally(tween(250)) { w -> -artDir * w } + fadeOut(tween(200)))
+                            } else {
+                                EnterTransition.None togetherWith ExitTransition.None
+                            }
+                        },
+                        label = "artworkSlide",
+                        modifier = Modifier.fillMaxSize(),
+                    ) { shownTrack ->
+                        ArtworkFill(shownTrack.artworkUri, shownTrack.album)
+                    }
+
+                    // Soft gradient melt into ambient backdrop
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height(110.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(Color.Transparent, So.Background.copy(alpha = 0.85f)),
+                                ),
+                            ),
                     )
-                    Text(
-                        track.artist,
-                        color = So.Muted,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.Center,
-                        style = MaterialTheme.typography.bodyLarge,
-                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                    // Top scrim for legible controls over bright art
+                    Box(
+                        Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .height(92.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(Color.Black.copy(alpha = 0.45f), Color.Transparent),
+                                ),
+                            ),
                     )
-                    if (track.album.isNotBlank()) {
-                        Text(
-                            track.album,
-                            color = So.Muted,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            textAlign = TextAlign.Center,
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
-                        )
+                    // Overlaid glassy top header
+                    Row(
+                        Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.34f))
+                                .border(0.75.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+                                .clickable(onClick = onCollapse),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Filled.KeyboardArrowDown,
+                                contentDescription = "Collapse now playing",
+                                tint = Color.White,
+                            )
+                        }
+                        Column(
+                            Modifier.weight(1f).padding(horizontal = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                "NOW PLAYING",
+                                color = Color.White.copy(alpha = 0.86f),
+                                style = MaterialTheme.typography.labelSmall,
+                                letterSpacing = 2.sp,
+                            )
+                            Text(
+                                SonoraLogic.sourceDisplayName(track.sourceType) + " • " + track.album,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                        Box(
+                            Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.34f))
+                                .border(0.75.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+                                .clickable { onOptions(track) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Filled.MoreVert,
+                                contentDescription = "Track options",
+                                tint = Color.White,
+                            )
+                        }
                     }
                 }
-                Spacer(Modifier.height(12.dp))
-                // Single pill quality chip (tap = Audio Info, as before).
-                // v1.1.9: this chip is now the ONLY format badge in
-                // the app, and the Settings toggle (retargeted to
-                // "Quality chip in player", default ON) controls it.
-                // v1.1.22: the Download icon sits at the former
-                // karaoke mic spot — the row's right end — while the
-                // chip itself stays centred.
-                Box(Modifier.fillMaxWidth()) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center,
-                        modifier = Modifier.align(Alignment.Center),
-                    ) {
-                        if (So.showFormatBadges) {
-                            Text(
-                                SonoraLogic.formatBadge(chipTrack),
-                                color = So.Accent.copy(alpha = 0.9f),
-                                style = MaterialTheme.typography.labelSmall,
-                                maxLines = 1,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .border(
-                                        1.dp, So.Accent.copy(alpha = 0.45f),
-                                        RoundedCornerShape(50),
-                                    )
-                                    .clickable { onShowAudioInfo(track) }
-                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+
+                // ---------- body: centred and wrapped in glass accents ----------
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .then(if (compactHeight) Modifier else Modifier.weight(1f))
+                        .padding(horizontal = 22.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Spacer(Modifier.height(6.dp))
+                    val useGlassCard = So.nowPlayingBackdrop == "glass"
+                    val titleContainer: @Composable (@Composable () -> Unit) -> Unit = { inner ->
+                        if (useGlassCard) {
+                            GlassSurface(
+                                modifier = Modifier.fillMaxWidth(),
+                                content = {
+                                    Column(
+                                        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                    ) { inner() }
+                                },
                             )
+                        } else {
+                            Column(
+                                Modifier.fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) { inner() }
                         }
-                        if (bitPerfect) {
-                            Spacer(Modifier.width(8.dp))
+                    }
+
+                    titleContainer {
+                        Text(
+                            track.title,
+                            color = So.Text,
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            track.artist,
+                            color = So.Muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center,
+                            style = MaterialTheme.typography.bodyLarge,
+                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                        )
+                        if (track.album.isNotBlank()) {
                             Text(
-                                "BIT-PERFECT", color = So.OnAccent,
-                                style = MaterialTheme.typography.labelSmall,
-                                modifier = Modifier.clip(RoundedCornerShape(50)).background(So.Accent)
-                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                track.album,
+                                color = So.Muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center,
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
                             )
                         }
                     }
-                    if (downloadState != SonoraLogic.DownloadIconState.HIDDEN) {
-                        val downloadDescription = when (downloadState) {
-                            SonoraLogic.DownloadIconState.DONE -> "Downloaded"
-                            SonoraLogic.DownloadIconState.DOWNLOADING ->
-                                "Downloading ${downloadProgress[track.id] ?: 0} percent, tap to cancel"
-                            SonoraLogic.DownloadIconState.WAITING_WIFI -> "Waiting for Wi-Fi"
-                            SonoraLogic.DownloadIconState.NOT_ALLOWED -> "Download not allowed for this source"
-                            else -> "Download"
+
+                    Spacer(Modifier.height(10.dp))
+                    Box(Modifier.fillMaxWidth()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                            modifier = Modifier.align(Alignment.Center),
+                        ) {
+                            if (So.showFormatBadges) {
+                                GlassPill(onClick = { onShowAudioInfo(track) }) {
+                                    Text(
+                                        SonoraLogic.formatBadge(chipTrack),
+                                        color = So.Accent,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                            if (bitPerfect) {
+                                Spacer(Modifier.width(8.dp))
+                                GlassPill(selected = true) {
+                                    Text(
+                                        "BIT-PERFECT",
+                                        color = So.OnAccent,
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                            }
+                        }
+                        if (downloadState != SonoraLogic.DownloadIconState.HIDDEN) {
+                            val downloadDescription = when (downloadState) {
+                                SonoraLogic.DownloadIconState.DONE -> "Downloaded"
+                                SonoraLogic.DownloadIconState.DOWNLOADING ->
+                                    "Downloading ${downloadProgress[track.id] ?: 0} percent, tap to cancel"
+                                SonoraLogic.DownloadIconState.WAITING_WIFI -> "Waiting for Wi-Fi"
+                                SonoraLogic.DownloadIconState.NOT_ALLOWED -> "Download not allowed for this source"
+                                else -> "Download"
+                            }
+                            IconButton(
+                                onClick = {
+                                    haptic(HapticFeedbackType.LongPress)
+                                    when (downloadState) {
+                                        SonoraLogic.DownloadIconState.READY,
+                                        SonoraLogic.DownloadIconState.WAITING_WIFI -> {
+                                            if (downloadMotionMs > 0) {
+                                                animScope.launch {
+                                                    downloadDrop.snapTo(0f)
+                                                    downloadDrop.animateTo(1f, tween(downloadMotionMs))
+                                                    downloadDrop.snapTo(0f)
+                                                }
+                                            }
+                                            val result = ui.cache.enqueue(track)
+                                            waitingForWifiTrackId =
+                                                if (result == com.sonora.audio.data.CacheManager.EnqueueResult.WIFI_BLOCKED) {
+                                                    track.id
+                                                } else {
+                                                    null
+                                                }
+                                            ui.onChanged()
+                                        }
+                                        SonoraLogic.DownloadIconState.DOWNLOADING -> {
+                                            ui.cache.cancel(track.id)
+                                            ui.onChanged()
+                                        }
+                                        SonoraLogic.DownloadIconState.NOT_ALLOWED -> {
+                                            android.widget.Toast.makeText(
+                                                context,
+                                                "Online songs are streaming-only",
+                                                android.widget.Toast.LENGTH_SHORT,
+                                            ).show()
+                                        }
+                                        else -> Unit
+                                    }
+                                },
+                                modifier = Modifier
+                                    .align(Alignment.CenterEnd)
+                                    .size(44.dp)
+                                    .semantics { contentDescription = downloadDescription },
+                            ) {
+                                DownloadStateIcon(
+                                    state = downloadState,
+                                    progress = downloadProgress[track.id],
+                                    drop = downloadDrop.value,
+                                    doneScale = downloadDoneScale.value,
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(16.dp))
+                    SeekBarSection(controller)
+
+                    Spacer(Modifier.height(14.dp))
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        IconButton(
+                            onClick = {
+                                haptic(HapticFeedbackType.TextHandleMove)
+                                controller.setShuffle(!shuffle)
+                                if (animationsOn) {
+                                    animScope.launch {
+                                        shuffleTwist.snapTo(0f)
+                                        shuffleTwist.animateTo(1f, tween(300))
+                                    }
+                                }
+                            },
+                            modifier = Modifier.size(44.dp),
+                        ) {
+                            val twist = shuffleTwist.value
+                            Icon(
+                                ShuffleIcon, contentDescription = "Shuffle",
+                                tint = if (shuffle) So.Accent else So.Muted,
+                                modifier = Modifier.size(20.dp).graphicsLayer {
+                                    rotationY = 360f * twist
+                                    val pulse = 1f + 0.18f * sin(Math.PI * twist.toDouble()).toFloat()
+                                    scaleX = pulse
+                                    scaleY = pulse
+                                    cameraDistance = 24f
+                                },
+                            )
+                        }
+                        IconButton(onClick = { goPrevious() }, modifier = Modifier.size(56.dp)) {
+                            Icon(
+                                SkipPreviousIcon, contentDescription = "Previous track",
+                                tint = So.Text, modifier = Modifier.size(34.dp),
+                            )
+                        }
+                        PlayPauseGlassButton(
+                            isPlaying = isPlaying,
+                            animationsOn = animationsOn,
+                            onClick = {
+                                haptic(HapticFeedbackType.LongPress)
+                                controller.togglePlayPause()
+                            },
+                        )
+                        IconButton(onClick = { goNext() }, modifier = Modifier.size(56.dp)) {
+                            Icon(
+                                SkipNextIcon, contentDescription = "Next track",
+                                tint = So.Text, modifier = Modifier.size(34.dp),
+                            )
                         }
                         IconButton(
                             onClick = {
-                                when (downloadState) {
-                                    SonoraLogic.DownloadIconState.READY,
-                                    SonoraLogic.DownloadIconState.WAITING_WIFI -> {
-                                        if (downloadMotionMs > 0) {
-                                            animScope.launch {
-                                                downloadDrop.snapTo(0f)
-                                                downloadDrop.animateTo(1f, tween(downloadMotionMs))
-                                                downloadDrop.snapTo(0f)
+                                haptic(HapticFeedbackType.TextHandleMove)
+                                controller.cycleRepeat()
+                                if (animationsOn) {
+                                    animScope.launch {
+                                        repeatSpin.snapTo(0f)
+                                        repeatSpin.animateTo(1f, tween(300))
+                                    }
+                                }
+                            },
+                            modifier = Modifier.size(44.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    RepeatIcon, contentDescription = "Repeat mode",
+                                    tint = if (repeat != Player.REPEAT_MODE_OFF) So.Accent else So.Muted,
+                                    modifier = Modifier.size(20.dp).graphicsLayer {
+                                        rotationZ = 360f * repeatSpin.value
+                                    },
+                                )
+                                if (repeat == Player.REPEAT_MODE_ONE) {
+                                    Text("1", color = So.Accent, style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    }
+
+                    if (!compactHeight) Spacer(Modifier.weight(1f)) else Spacer(Modifier.height(14.dp))
+
+                    // ---------- glassy action dock: Like / EQ / Queue / Info ----------
+                    GlassSurface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(18.dp),
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            PlayerAction(
+                                label = "Like",
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    haptic(HapticFeedbackType.LongPress)
+                                    val nowFavorite = !isFavorite
+                                    ui.store.setFavorite(track, nowFavorite)
+                                    ui.onChanged()
+                                    if (animationsOn) {
+                                        animScope.launch {
+                                            likeBurst = nowFavorite
+                                            likeAnim.snapTo(0f)
+                                            likeAnim.animateTo(1f, tween(450))
+                                        }
+                                    }
+                                },
+                            ) {
+                                Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+                                    val p = likeAnim.value
+                                    if (likeBurst && p > 0f && p < 1f) {
+                                        Canvas(Modifier.fillMaxSize()) {
+                                            val particles = SonoraLogic.likeBurstParticles(p)
+                                            val centre = Offset(size.width / 2f, size.height / 2f)
+                                            val dist = particles.firstOrNull()?.distanceFraction ?: 0f
+                                            drawCircle(
+                                                color = So.Accent.copy(alpha = (1f - p) * 0.55f),
+                                                radius = size.minDimension / 2f * (0.45f + 0.55f * dist),
+                                                center = centre,
+                                                style = Stroke(width = 1.5.dp.toPx()),
+                                            )
+                                            particles.forEach { particle ->
+                                                val rad = Math.toRadians(particle.angleDeg.toDouble())
+                                                val r = dist * size.minDimension * 0.46f
+                                                drawCircle(
+                                                    color = So.Accent.copy(alpha = particle.alpha),
+                                                    radius = 2.6.dp.toPx() * particle.scale,
+                                                    center = Offset(
+                                                        centre.x + (cos(rad) * r).toFloat(),
+                                                        centre.y + (sin(rad) * r).toFloat(),
+                                                    ),
+                                                )
                                             }
                                         }
-                                        val result = ui.cache.enqueue(track)
-                                        waitingForWifiTrackId =
-                                            if (result == com.sonora.audio.data.CacheManager.EnqueueResult.WIFI_BLOCKED) {
-                                                track.id
-                                            } else {
-                                                null
-                                            }
-                                        ui.onChanged()
                                     }
-                                    SonoraLogic.DownloadIconState.DOWNLOADING -> {
-                                        ui.cache.cancel(track.id)
-                                        ui.onChanged()
+                                    val heartScale = if (likeBurst) {
+                                        SonoraLogic.likePopScale(likeAnim.value)
+                                    } else {
+                                        1f - 0.18f * sin(Math.PI * likeAnim.value).toFloat()
                                     }
-                                    SonoraLogic.DownloadIconState.NOT_ALLOWED -> {
-                                        android.widget.Toast.makeText(
-                                            context,
-                                            "Online songs are streaming-only",
-                                            android.widget.Toast.LENGTH_SHORT,
-                                        ).show()
-                                    }
-                                    else -> Unit
-                                }
-                            },
-                            modifier = Modifier
-                                .align(Alignment.CenterEnd)
-                                .size(44.dp)
-                                .semantics { contentDescription = downloadDescription },
-                        ) {
-                            DownloadStateIcon(
-                                state = downloadState,
-                                progress = downloadProgress[track.id],
-                                drop = downloadDrop.value,
-                                doneScale = downloadDoneScale.value,
-                            )
-                        }
-                    }
-                }
-
-                Spacer(Modifier.height(24.dp))
-                SeekBarSection(controller)
-
-                Spacer(Modifier.height(18.dp))
-                // Transport — quiet shuffle/repeat at the ends, the
-                // frosted-glass play/pause at the centre.
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconButton(
-                        onClick = {
-                            controller.setShuffle(!shuffle)
-                            if (animationsOn) {
-                                animScope.launch {
-                                    shuffleTwist.snapTo(0f)
-                                    shuffleTwist.animateTo(1f, tween(300))
-                                }
-                            }
-                        },
-                        modifier = Modifier.size(44.dp),
-                    ) {
-                        val twist = shuffleTwist.value
-                        Icon(
-                            ShuffleIcon, contentDescription = "Shuffle",
-                            tint = if (shuffle) So.Accent else So.Muted,
-                            modifier = Modifier.size(20.dp).graphicsLayer {
-                                rotationY = 360f * twist
-                                val pulse = 1f + 0.18f * sin(Math.PI * twist.toDouble()).toFloat()
-                                scaleX = pulse
-                                scaleY = pulse
-                                cameraDistance = 24f
-                            },
-                        )
-                    }
-                    IconButton(onClick = { goPrevious() }, modifier = Modifier.size(56.dp)) {
-                        Icon(
-                            SkipPreviousIcon, contentDescription = "Previous track",
-                            tint = So.Text, modifier = Modifier.size(34.dp),
-                        )
-                    }
-                    PlayPauseGlassButton(
-                        isPlaying = isPlaying,
-                        animationsOn = animationsOn,
-                        onClick = { controller.togglePlayPause() },
-                    )
-                    IconButton(onClick = { goNext() }, modifier = Modifier.size(56.dp)) {
-                        Icon(
-                            SkipNextIcon, contentDescription = "Next track",
-                            tint = So.Text, modifier = Modifier.size(34.dp),
-                        )
-                    }
-                    IconButton(
-                        onClick = {
-                            controller.cycleRepeat()
-                            if (animationsOn) {
-                                animScope.launch {
-                                    repeatSpin.snapTo(0f)
-                                    repeatSpin.animateTo(1f, tween(300))
-                                }
-                            }
-                        },
-                        modifier = Modifier.size(44.dp),
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                RepeatIcon, contentDescription = "Repeat mode",
-                                tint = if (repeat != Player.REPEAT_MODE_OFF) So.Accent else So.Muted,
-                                modifier = Modifier.size(20.dp).graphicsLayer {
-                                    rotationZ = 360f * repeatSpin.value
-                                },
-                            )
-                            if (repeat == Player.REPEAT_MODE_ONE) {
-                                Text("1", color = So.Accent, style = MaterialTheme.typography.labelSmall)
-                            }
-                        }
-                    }
-                }
-
-                // Leftover height collects here, so the action row
-                // and the playlist button sit at the bottom.
-                Spacer(Modifier.weight(1f))
-
-                // ---------- quiet action row: Like / EQ / Queue / Info ----------
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    PlayerAction(
-                        label = "Like",
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            val nowFavorite = !isFavorite
-                            ui.store.setFavorite(track, nowFavorite)
-                            ui.onChanged()
-                            animScope.launch {
-                                likeBurst = nowFavorite
-                                likeAnim.snapTo(0f)
-                                likeAnim.animateTo(1f, tween(450))
-                            }
-                        },
-                    ) {
-                        Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
-                            // Item 9 burst layer: an expanding ring +
-                            // six sparks, geometry from SonoraLogic,
-                            // drawn only while the tap animation runs.
-                            val p = likeAnim.value
-                            if (likeBurst && p > 0f && p < 1f) {
-                                Canvas(Modifier.fillMaxSize()) {
-                                    val particles = SonoraLogic.likeBurstParticles(p)
-                                    val centre = Offset(size.width / 2f, size.height / 2f)
-                                    val dist = particles.firstOrNull()?.distanceFraction ?: 0f
-                                    drawCircle(
-                                        color = So.Accent.copy(alpha = (1f - p) * 0.55f),
-                                        radius = size.minDimension / 2f * (0.45f + 0.55f * dist),
-                                        center = centre,
-                                        style = Stroke(width = 1.5.dp.toPx()),
+                                    Icon(
+                                        if (isFavorite) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                                        contentDescription = "Like",
+                                        tint = if (isFavorite) So.Accent else So.Muted,
+                                        modifier = Modifier.graphicsLayer {
+                                            scaleX = heartScale
+                                            scaleY = heartScale
+                                        },
                                     )
-                                    particles.forEach { particle ->
-                                        val rad = Math.toRadians(particle.angleDeg.toDouble())
-                                        val r = dist * size.minDimension * 0.46f
-                                        drawCircle(
-                                            color = So.Accent.copy(alpha = particle.alpha),
-                                            radius = 2.6.dp.toPx() * particle.scale,
-                                            center = Offset(
-                                                centre.x + (cos(rad) * r).toFloat(),
-                                                centre.y + (sin(rad) * r).toFloat(),
-                                            ),
-                                        )
-                                    }
                                 }
                             }
-                            val heartScale = if (likeBurst) {
-                                SonoraLogic.likePopScale(likeAnim.value)
-                            } else {
-                                1f - 0.18f * sin(Math.PI * likeAnim.value).toFloat()
+                            PlayerAction(label = "EQ", modifier = Modifier.weight(1f), onClick = onShowEqualizer) {
+                                Icon(EqIcon, contentDescription = "Equalizer", tint = So.Muted)
                             }
+                            PlayerAction(label = "Queue", modifier = Modifier.weight(1f), onClick = onShowQueue) {
+                                Icon(Icons.Filled.List, contentDescription = "Queue", tint = So.Muted)
+                            }
+                            PlayerAction(label = "Info", modifier = Modifier.weight(1f), onClick = { onShowAudioInfo(track) }) {
+                                Icon(Icons.Filled.Info, contentDescription = "Audio info", tint = So.Muted)
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+                    GlassSurface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .clickable { showAddToPlaylist = true },
+                        shape = RoundedCornerShape(14.dp),
+                        accentTint = true,
+                    ) {
+                        Row(
+                            Modifier.fillMaxSize(),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             Icon(
-                                if (isFavorite) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
-                                contentDescription = "Like",
-                                tint = if (isFavorite) So.Accent else So.Muted,
-                                modifier = Modifier.graphicsLayer {
-                                    scaleX = heartScale
-                                    scaleY = heartScale
-                                },
+                                Icons.Filled.Add,
+                                contentDescription = null,
+                                tint = So.Accent,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                "Add to Playlist",
+                                color = So.Accent,
+                                fontWeight = FontWeight.SemiBold,
+                                style = MaterialTheme.typography.titleMedium,
                             )
                         }
                     }
-                    PlayerAction(label = "EQ", modifier = Modifier.weight(1f), onClick = onShowEqualizer) {
-                        Icon(EqIcon, contentDescription = "Equalizer", tint = So.Muted)
-                    }
-                    PlayerAction(label = "Queue", modifier = Modifier.weight(1f), onClick = onShowQueue) {
-                        Icon(Icons.Filled.List, contentDescription = "Queue", tint = So.Muted)
-                    }
-                    PlayerAction(label = "Info", modifier = Modifier.weight(1f), onClick = { onShowAudioInfo(track) }) {
-                        Icon(Icons.Filled.Info, contentDescription = "Audio info", tint = So.Muted)
-                    }
+                    Spacer(Modifier.height(14.dp))
                 }
-
-                Spacer(Modifier.height(12.dp))
-                // ---------- the unmistakable Add to Playlist button ----------
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(52.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .border(1.dp, So.Accent.copy(alpha = 0.6f), RoundedCornerShape(14.dp))
-                        .clickable { showAddToPlaylist = true },
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(
-                        Icons.Filled.Add,
-                        contentDescription = null,
-                        tint = So.Accent,
-                        modifier = Modifier.size(20.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        "Add to Playlist",
-                        color = So.Accent,
-                        fontWeight = FontWeight.SemiBold,
-                        style = MaterialTheme.typography.titleMedium,
-                    )
-                }
-                Spacer(Modifier.height(16.dp))
             }
         }
     }
 }
 
-
-/**
- * The C3c play/pause button: a 62 dp frosted-glass disc —
- * translucent dark (light in Light theme), a thin light border,
- * a plain glyph — with a SOFT PULSE while playing: two halo
- * rings in the accent tone at low opacity expanding in turn,
- * plus a gentle breathing scale. Paused = perfectly still.
- */
 @Composable
 private fun PlayPauseGlassButton(
     isPlaying: Boolean,
     animationsOn: Boolean = true,
     onClick: () -> Unit,
 ) {
-    // v1.1.15 (audit P2): the pulse honours the same system
-    // animator-scale verdict as the shuffle/repeat animations —
-    // animations off system-wide means a still button.
     val pulsing = isPlaying && animationsOn
     val phase: Float
     val breathe: Float
@@ -766,59 +773,51 @@ private fun PlayPauseGlassButton(
             listOf(phase, (phase + 0.5f) % 1f).forEach { p ->
                 Box(
                     Modifier
-                        .size(62.dp)
+                        .size(64.dp)
                         .graphicsLayer {
-                            val s = 1f + 0.55f * p
+                            val s = 1f + 0.52f * p
                             scaleX = s
                             scaleY = s
                         }
                         .border(
-                            2.dp, So.Accent.copy(alpha = (1f - p) * 0.28f),
+                            2.dp, So.Accent.copy(alpha = (1f - p) * 0.30f),
                             CircleShape,
                         ),
                 )
             }
         }
-        Box(
-            Modifier
-                .size(62.dp)
+        GlassSurface(
+            modifier = Modifier
+                .size(64.dp)
                 .graphicsLayer {
                     if (pulsing) {
                         scaleX = breathe
                         scaleY = breathe
                     }
                 }
-                .shadow(8.dp, CircleShape)
-                .clip(CircleShape)
-                .background(
-                    if (So.isDark) Color.Black.copy(alpha = 0.42f)
-                    else Color.White.copy(alpha = 0.55f),
-                )
-                .border(1.dp, So.Text.copy(alpha = 0.28f), CircleShape)
+                .shadow(10.dp, CircleShape)
                 .clickable(onClick = onClick),
-            contentAlignment = Alignment.Center,
+            shape = CircleShape,
+            strong = true,
         ) {
-            androidx.compose.animation.Crossfade(
-                targetState = isPlaying,
-                animationSpec = tween(150),
-                label = "playPauseMorph",
-            ) { playing ->
-                Icon(
-                    if (playing) PauseIcon else Icons.Filled.PlayArrow,
-                    contentDescription = if (playing) "Pause" else "Play",
-                    tint = So.Text,
-                    modifier = Modifier.size(30.dp),
-                )
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                androidx.compose.animation.Crossfade(
+                    targetState = isPlaying,
+                    animationSpec = tween(if (animationsOn) 150 else 0),
+                    label = "playPauseMorph",
+                ) { playing ->
+                    Icon(
+                        if (playing) PauseIcon else Icons.Filled.PlayArrow,
+                        contentDescription = if (playing) "Pause" else "Play",
+                        tint = So.Text,
+                        modifier = Modifier.size(30.dp),
+                    )
+                }
             }
         }
     }
 }
 
-/**
- * Edge-bleed artwork: the cover cropped to fill the whole art
- * zone. With no artwork, the placeholder follows the C3c mock —
- * the album name set large over a soft gradient.
- */
 @Composable
 private fun ArtworkFill(uri: String?, albumName: String = "") {
     val bmp = rememberArtwork(uri)
@@ -863,12 +862,6 @@ private fun ArtworkFill(uri: String?, albumName: String = "") {
     }
 }
 
-/**
- * v1.1.22 Download glyph for the mic spot: the same filled
- * arrow-and-tray silhouette as the app's DownloadIcon, drawn
- * directly so the tap-drop, the thin progress line and the done
- * check can move without leaving the player's quiet language.
- */
 @Composable
 private fun DownloadStateIcon(
     state: SonoraLogic.DownloadIconState,
@@ -948,7 +941,6 @@ private fun DownloadStateIcon(
     }
 }
 
-/** One labelled cell of the quiet action row (icon over caption). */
 @Composable
 private fun PlayerAction(
     label: String,
@@ -963,24 +955,14 @@ private fun PlayerAction(
             .clickable(onClick = onClick)
             .padding(vertical = 4.dp),
     ) {
-        Box(Modifier.height(48.dp), contentAlignment = Alignment.Center) { content() }
+        Box(Modifier.height(42.dp), contentAlignment = Alignment.Center) { content() }
         if (So.showPlayerActionLabels) {
-            Spacer(Modifier.height(3.dp))
+            Spacer(Modifier.height(2.dp))
             Text(label, color = So.Muted, style = MaterialTheme.typography.labelSmall)
         }
     }
 }
 
-/**
- * The C3c timeline — leaf composable, and the ONLY place playback
- * progress is polled (250 ms, spec bug rule 1). A thin 3 dp line
- * (buffered portion as a subtle middle layer, played portion in
- * the accent at muted alpha) with a small thumb that grows while
- * scrubbing; elapsed time at the left and remaining at the right
- * on the row UNDER the line, as in the mock. Scrubbing semantics
- * are the long-standing ones: drag/tap updates a preview position,
- * and the seek itself lands on release (tap seeks immediately).
- */
 @Composable
 private fun SeekBarSection(controller: PlayerController) {
     var position by remember { mutableLongStateOf(0L) }
@@ -1039,12 +1021,10 @@ private fun SeekBarSection(controller: PlayerController) {
                 },
             contentAlignment = Alignment.CenterStart,
         ) {
-            // Base line.
             Box(
                 Modifier.fillMaxWidth().height(3.dp)
                     .clip(RoundedCornerShape(2.dp)).background(So.Elevated),
             )
-            // Buffered portion — subtle middle layer.
             if (bufferedFraction > 0f) {
                 Box(
                     Modifier.fillMaxWidth(bufferedFraction).height(3.dp)
@@ -1052,12 +1032,10 @@ private fun SeekBarSection(controller: PlayerController) {
                         .background(So.Muted.copy(alpha = 0.45f)),
                 )
             }
-            // Played portion — the accent at muted alpha (mock C3c).
             Box(
                 Modifier.fillMaxWidth(shownFraction).height(3.dp)
                     .clip(RoundedCornerShape(2.dp)).background(So.Accent.copy(alpha = 0.85f)),
             )
-            // Small thumb riding the end of the played portion.
             Box(
                 Modifier.fillMaxWidth(shownFraction).fillMaxHeight(),
                 contentAlignment = Alignment.CenterEnd,
@@ -1101,7 +1079,7 @@ private fun SeekBarSection(controller: PlayerController) {
     }
 }
 
-/** Persistent mini player above the bottom bar. */
+/** Persistent Glassy Pro mini player above the bottom bar. */
 @Composable
 fun MiniPlayer(
     controller: PlayerController,
@@ -1112,10 +1090,12 @@ fun MiniPlayer(
     val index by controller.currentIndex.collectAsState()
     val isPlaying by controller.isPlaying.collectAsState()
     val track = queue.getOrNull(index) ?: return
+    val animationsOn = rememberAnimationsEnabled()
+    val haptic = rememberProHaptic()
 
     var position by remember { mutableLongStateOf(0L) }
     var duration by remember { mutableLongStateOf(1L) }
-    androidx.compose.runtime.LaunchedEffect(track.id, isPlaying) {
+    LaunchedEffect(track.id, isPlaying) {
         position = controller.currentPositionMs()
         duration = controller.durationMs().coerceAtLeast(1L)
         while (isPlaying) {
@@ -1126,17 +1106,12 @@ fun MiniPlayer(
     }
 
     val shape = RoundedCornerShape(16.dp)
-    Column(
-        modifier
+    GlassSurface(
+        modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 10.dp, vertical = 4.dp)
-            .clip(shape)
-            .background(So.Elevated)
-            .border(0.75.dp, So.Border.copy(alpha = 0.6f), shape)
             .pointerInput(track.id, So.artworkSwipeEnabled) {
                 if (!So.artworkSwipeEnabled) return@pointerInput
-                // (E) Same fix as the artwork: absolute positions,
-                // left = next, right = previous item immediately.
                 var startX = 0f
                 var lastX = 0f
                 detectHorizontalDragGestures(
@@ -1146,61 +1121,92 @@ fun MiniPlayer(
                     },
                     onDragEnd = {
                         when (SonoraLogic.swipeAction(lastX - startX)) {
-                            SonoraLogic.SwipeAction.NEXT -> controller.next()
-                            SonoraLogic.SwipeAction.PREVIOUS -> controller.forcePreviousItem()
+                            SonoraLogic.SwipeAction.NEXT -> {
+                                haptic(HapticFeedbackType.TextHandleMove)
+                                controller.next()
+                            }
+                            SonoraLogic.SwipeAction.PREVIOUS -> {
+                                haptic(HapticFeedbackType.TextHandleMove)
+                                controller.forcePreviousItem()
+                            }
                             SonoraLogic.SwipeAction.NONE -> Unit
                         }
                     },
                 ) { change, _ -> lastX = change.position.x }
             },
+        shape = shape,
+        strong = true,
     ) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (So.showMiniPlayerArtwork) {
-                Box(Modifier.clickable { onOpen() }) {
-                    ArtworkImage(track.artworkUri, 44.dp)
-                }
-                Spacer(Modifier.padding(horizontal = 6.dp))
-            }
-            Column(
-                Modifier.weight(1f).clip(RoundedCornerShape(6.dp))
-                    .padding(vertical = 2.dp)
-                    .clickable { onOpen() },
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    track.title, color = So.Text, maxLines = 1,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.basicMarquee(),
-                    style = MaterialTheme.typography.titleMedium,
-                )
-                Text(track.artist, color = So.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.bodySmall)
-            }
-            IconButton(onClick = { controller.togglePlayPause() }, modifier = Modifier.size(48.dp)) {
-                androidx.compose.animation.Crossfade(
-                    targetState = isPlaying,
-                    animationSpec = tween(150),
-                    label = "miniPlayPauseMorph",
-                ) { playing ->
-                    Icon(
-                        if (playing) PauseIcon else Icons.Filled.PlayArrow,
-                        contentDescription = if (playing) "Pause" else "Play", tint = So.Text,
+                if (So.showMiniPlayerArtwork) {
+                    Box(Modifier.clickable { onOpen() }) {
+                        ArtworkImage(track.artworkUri, 44.dp)
+                    }
+                    Spacer(Modifier.width(10.dp))
+                }
+                Column(
+                    Modifier.weight(1f).clip(RoundedCornerShape(6.dp))
+                        .padding(vertical = 2.dp)
+                        .clickable { onOpen() },
+                ) {
+                    Text(
+                        track.title,
+                        color = So.Text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = if (animationsOn) Modifier.basicMarquee() else Modifier,
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Text(
+                        track.artist,
+                        color = So.Muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodySmall,
                     )
                 }
+                IconButton(
+                    onClick = {
+                        haptic(HapticFeedbackType.LongPress)
+                        controller.togglePlayPause()
+                    },
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    androidx.compose.animation.Crossfade(
+                        targetState = isPlaying,
+                        animationSpec = tween(if (animationsOn) 150 else 0),
+                        label = "miniPlayPauseMorph",
+                    ) { playing ->
+                        Icon(
+                            if (playing) PauseIcon else Icons.Filled.PlayArrow,
+                            contentDescription = if (playing) "Pause" else "Play",
+                            tint = So.Text,
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = {
+                        haptic(HapticFeedbackType.TextHandleMove)
+                        controller.next()
+                    },
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(SkipNextIcon, contentDescription = "Next track", tint = So.Text)
+                }
             }
-            IconButton(onClick = { controller.next() }, modifier = Modifier.size(48.dp)) {
-                Icon(SkipNextIcon, contentDescription = "Next track", tint = So.Text)
+            if (So.miniPlayerProgress) {
+                LinearProgressIndicator(
+                    progress = { (position.toFloat() / duration).coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth().height(2.5.dp),
+                    color = So.Accent,
+                    trackColor = So.Border.copy(alpha = 0.35f),
+                )
             }
-        }
-        if (So.miniPlayerProgress) {
-            LinearProgressIndicator(
-                progress = { (position.toFloat() / duration).coerceIn(0f, 1f) },
-                modifier = Modifier.fillMaxWidth().height(2.5.dp),
-                color = So.Accent,
-                trackColor = So.Border.copy(alpha = 0.4f),
-            )
         }
     }
 }

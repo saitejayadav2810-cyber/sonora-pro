@@ -4,6 +4,7 @@ import android.content.ContentUris
 import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import android.provider.MediaStore
 
 /**
@@ -33,7 +34,11 @@ object MediaStoreScanner {
             MediaStore.Audio.Media.DATE_ADDED,
             MediaStore.Audio.Media.IS_MUSIC,
         )
-        val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
+        val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            "${MediaStore.Audio.Media.IS_MUSIC} != 0 AND ${MediaStore.Audio.Media.IS_PENDING} == 0"
+        } else {
+            "${MediaStore.Audio.Media.IS_MUSIC} != 0"
+        }
         try {
             context.contentResolver.query(uri, projection, selection, null, null)?.use { c ->
                 val idI = c.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
@@ -53,9 +58,13 @@ object MediaStoreScanner {
                     val id = c.getLong(idI)
                     val albumId = c.getLong(albumIdI)
                     val folder = path.substringBeforeLast('/', "")
-                    // v1.1.3: FLAC files carry their true sample rate /
-                    // bit depth in STREAMINFO — parse the first KB so
-                    // badges and Audio Info show real values, not blanks.
+                    val trackUri = ContentUris.withAppendedId(uri, id).toString()
+                    val trackTitle = c.getString(titleI)?.ifBlank {
+                        path.substringAfterLast('/').substringBeforeLast('.')
+                    } ?: path.substringAfterLast('/')
+                    val trackArtist = c.getString(artistI)?.ifBlank { "Unknown Artist" } ?: "Unknown Artist"
+                    val trackAlbum = c.getString(albumI)?.ifBlank { "Unknown Album" } ?: "Unknown Album"
+                    // Pass trackUri so Android 11+ Scoped Storage can read FLAC STREAMINFO via ContentResolver.
                     val flacInfo = if (mime?.lowercase()?.contains("flac") == true ||
                         path.lowercase().endsWith(".flac")
                     ) {
@@ -63,7 +72,7 @@ object MediaStoreScanner {
                             TagReader.readBytes(
                                 context,
                                 AudioTrack(
-                                    id = "local_$id", title = "", mediaUri = "",
+                                    id = "local_$id", title = "", mediaUri = trackUri,
                                     sourceType = SourceTypes.LOCAL, filePath = path,
                                     mimeType = mime,
                                 ),
@@ -74,27 +83,21 @@ object MediaStoreScanner {
                     out += AudioTrack(
                         id = "local_$id",
                         sourceType = SourceTypes.LOCAL,
-                        title = c.getString(titleI)?.ifBlank { path.substringAfterLast('/').substringBeforeLast('.') }
-                            ?: path.substringAfterLast('/'),
-                        artist = c.getString(artistI)?.ifBlank { "Unknown Artist" } ?: "Unknown Artist",
-                        album = c.getString(albumI)?.ifBlank { "Unknown Album" } ?: "Unknown Album",
+                        title = trackTitle,
+                        artist = trackArtist,
+                        album = trackAlbum,
                         albumArtist = if (albumArtistI >= 0) c.getString(albumArtistI) ?: "" else "",
-                        durationMs = c.getLong(durI),
-                        mediaUri = ContentUris.withAppendedId(uri, id).toString(),
+                        durationMs = c.getLong(durI).coerceAtLeast(0L),
+                        mediaUri = trackUri,
                         artworkUri = if (albumId > 0) ContentUris.withAppendedId(ALBUM_ART_URI, albumId).toString() else null,
                         mimeType = mime,
                         sampleRateHz = flacInfo?.sampleRateHz ?: 0,
                         bitDepth = flacInfo?.bitDepth ?: 0,
-                        dateAddedSec = c.getLong(addedI),
+                        dateAddedSec = c.getLong(addedI).coerceAtLeast(0L),
                         folderPath = folder,
                         isCacheable = false,
                         albumId = albumId,
-                        // v1.1.3 (item 18): same key the local album
-                        // grouping builds (SonoraLogic album group).
-                        albumKey = "local_album_" +
-                            (c.getString(albumI)?.ifBlank { "Unknown Album" } ?: "Unknown Album").lowercase() +
-                            "|" +
-                            (c.getString(artistI)?.ifBlank { "Unknown Artist" } ?: "Unknown Artist").lowercase(),
+                        albumKey = "local_album_${trackAlbum.lowercase()}|${trackArtist.lowercase()}",
                         filePath = path,
                     )
                 }

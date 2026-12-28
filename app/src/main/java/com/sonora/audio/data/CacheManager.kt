@@ -8,11 +8,13 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
-import java.util.Collections
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
@@ -20,20 +22,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import okhttp3.Call
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
 /**
- * Offline downloads (Phase 7; public storage since v1.1.22).
- * Downloads run on a coroutine scope with per-track progress state
- * and a persisted record per track (CachedTrackInfo). Finished
- * songs are published to the public Music/Sonora folder through
- * MediaStore, so they stay on the phone even if Sonora is
- * uninstalled. Only tracks whose source allows downloading (see
- * [DspLogic.cacheAllowed]) are saved. Redirects are followed
- * (Audius stream URLs redirect to the file).
+ * Offline downloads (Phase 7; public storage in Music/Sonora).
+ * Synchronizes download cache reads, guards per-track starts with unique tokens,
+ * updates progress atomically, and offloads file/DB cleanups to IO.
  */
 class CacheManager(
     context: Context,
@@ -43,6 +42,7 @@ class CacheManager(
     private val appContext = context.applicationContext
     private val legacyDir = File(appContext.filesDir, "offline_cache")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val client: OkHttpClient = com.sonora.audio.remote.Http.client.newBuilder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
@@ -51,16 +51,30 @@ class CacheManager(
         .followSslRedirects(true)
         .build()
     private val activeCalls = ConcurrentHashMap<String, Call>()
-    private val pendingStarts: MutableSet<String> =
-        Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
-    private val cancelledStarts: MutableSet<String> =
-        Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    private val activeTokens = ConcurrentHashMap<String, String>()
+    private val doneCacheLock = Any()
+    @Volatile private var doneCache: Map<String, CachedTrackInfo>? = null
+    // Short-lived cache of content:// existence checks so queue building never blocks Main repeatedly.
+    private val verifiedContentAt = ConcurrentHashMap<String, Long>()
 
     private val _progress = MutableStateFlow<Map<String, Int>>(emptyMap())
     /** trackId -> percent for in-flight downloads. */
     val progress: StateFlow<Map<String, Int>> = _progress
 
-    var onChanged: (() -> Unit)? = null
+    @Volatile var onChanged: (() -> Unit)? = null
+
+    init {
+        scope.launch { doneRecords() }
+    }
+
+    private fun notifyChanged() {
+        val cb = onChanged ?: return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            cb()
+        } else {
+            mainHandler.post { onChanged?.invoke() }
+        }
+    }
 
     enum class EnqueueResult {
         ENQUEUED, ALREADY_CACHED, ALREADY_DOWNLOADING, NOT_ALLOWED, WIFI_BLOCKED, FAILED,
@@ -86,10 +100,15 @@ class CacheManager(
 
     private fun isContentRef(ref: String): Boolean = ref.startsWith("content://")
 
-    private fun storedExists(ref: String): Boolean {
+    private fun storedExists(ref: String, allowCache: Boolean = true): Boolean {
         if (ref.isBlank()) return false
-        return if (isContentRef(ref)) {
-            try {
+        if (isContentRef(ref)) {
+            val now = System.currentTimeMillis()
+            if (allowCache) {
+                val cachedAt = verifiedContentAt[ref]
+                if (cachedAt != null && now - cachedAt < 15_000L) return true
+            }
+            val exists = try {
                 appContext.contentResolver.query(
                     Uri.parse(ref),
                     arrayOf(MediaStore.Audio.Media._ID),
@@ -98,9 +117,10 @@ class CacheManager(
             } catch (_: Throwable) {
                 false
             }
-        } else {
-            File(ref).exists()
+            if (exists) verifiedContentAt[ref] = now else verifiedContentAt.remove(ref)
+            return exists
         }
+        return File(ref).exists()
     }
 
     private fun storedSize(rec: CachedTrackInfo): Long {
@@ -127,26 +147,21 @@ class CacheManager(
 
     private fun deleteStored(ref: String) {
         if (ref.isBlank()) return
+        verifiedContentAt.remove(ref)
         try {
             if (isContentRef(ref)) {
                 appContext.contentResolver.delete(Uri.parse(ref), null, null)
             } else {
                 File(ref).delete()
-                File(ref + ".part").delete()
+                File("$ref.part").delete()
             }
         } catch (_: Throwable) {
             // Best-effort cleanup; the record update still proceeds.
         }
     }
 
-    // v1.1.9 (AUDIT P1-8): the DONE-record set is loaded ONCE into
-    // memory and invalidated on every mutation — mediaItem() calls
-    // this for every queue track, and the old path ran a SQL query
-    // (previously a full table scan) plus file checks per item.
-    @Volatile private var doneCache: Map<String, CachedTrackInfo>? = null
-
     private fun doneRecords(): Map<String, CachedTrackInfo> =
-        doneCache ?: synchronized(this) {
+        doneCache ?: synchronized(doneCacheLock) {
             doneCache ?: store.cachedTracks()
                 .filter { it.status == CachedTrackInfo.STATUS_DONE }
                 .associateBy { it.trackId }
@@ -154,7 +169,10 @@ class CacheManager(
         }
 
     private fun invalidateDoneCache() {
-        doneCache = null
+        synchronized(doneCacheLock) {
+            doneCache = null
+        }
+        verifiedContentAt.clear()
     }
 
     fun isCached(trackId: String): Boolean {
@@ -173,22 +191,13 @@ class CacheManager(
         }
     }
 
-    /**
-     * Startup repair: a download interrupted by process death
-     * leaves its record at STATUS_DOWNLOADING forever — the Offline
-     * tab then shows a download that will never finish. Any
-     * persisted DOWNLOADING record with no live call is marked
-     * FAILED (the user can retry) and its pending public item is
-     * removed. Finished legacy app-private downloads are then
-     * migrated to public Music/Sonora storage.
-     */
     fun reconcileStaleDownloads() {
         scope.launch {
             var changed = false
             val stale = store.cachedTracks().filter {
                 it.status == CachedTrackInfo.STATUS_DOWNLOADING &&
                     !activeCalls.containsKey(it.trackId) &&
-                    !pendingStarts.contains(it.trackId)
+                    !activeTokens.containsKey(it.trackId)
             }
             stale.forEach { rec ->
                 deleteStored(rec.localPath)
@@ -199,12 +208,11 @@ class CacheManager(
             if (migrateLegacyDownloads()) changed = true
             if (changed) {
                 invalidateDoneCache()
-                onChanged?.invoke()
+                notifyChanged()
             }
         }
     }
 
-    /** Copies finished pre-v1.1.22 app-private downloads to Music/Sonora. */
     private fun migrateLegacyDownloads(): Boolean {
         var changed = false
         val legacy = store.cachedTracks().filter {
@@ -248,7 +256,7 @@ class CacheManager(
     }
 
     fun isDownloading(trackId: String): Boolean =
-        activeCalls.containsKey(trackId) || pendingStarts.contains(trackId)
+        activeCalls.containsKey(trackId) || activeTokens.containsKey(trackId)
 
     private fun onWifi(): Boolean {
         val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -263,23 +271,31 @@ class CacheManager(
             DiagLog.log("cache", "Refused (source does not allow download): ${track.title}")
             return EnqueueResult.NOT_ALLOWED
         }
+        if (track.mediaUri.toHttpUrlOrNull() == null) {
+            DiagLog.log("cache", "Refused (invalid URL): ${track.title}")
+            return EnqueueResult.FAILED
+        }
         if (isCached(track.id)) return EnqueueResult.ALREADY_CACHED
-        if (isDownloading(track.id)) return EnqueueResult.ALREADY_DOWNLOADING
+        val token = UUID.randomUUID().toString()
+        if (activeTokens.putIfAbsent(track.id, token) != null) {
+            return EnqueueResult.ALREADY_DOWNLOADING
+        }
         if (settings.wifiOnlyCache && !onWifi()) {
+            activeTokens.remove(track.id, token)
             DiagLog.log("cache", "Deferred (Wi-Fi only, not on Wi-Fi): ${track.title}")
             return EnqueueResult.WIFI_BLOCKED
         }
-        store.saveTrackPayload(track)
-        pendingStarts.add(track.id)
-        onChanged?.invoke()
+        notifyChanged()
         scope.launch {
             try {
-                // Clear a stale failed/missing target before retrying.
+                store.saveTrackPayload(track)
+                if (activeTokens[track.id] != token) return@launch
                 store.cachedTrack(track.id)?.let { old ->
-                    if (old.status != CachedTrackInfo.STATUS_DONE || !storedExists(old.localPath)) {
+                    if (old.status != CachedTrackInfo.STATUS_DONE || !storedExists(old.localPath, allowCache = false)) {
                         deleteStored(old.localPath)
                     }
                 }
+                if (activeTokens[track.id] != token) return@launch
                 val target = insertPublicItem(track)
                 if (target == null) {
                     store.upsertCached(
@@ -292,7 +308,7 @@ class CacheManager(
                     DiagLog.log("cache", "Failed to create public download item: ${track.title}")
                     return@launch
                 }
-                if (cancelledStarts.contains(track.id)) {
+                if (activeTokens[track.id] != token) {
                     deleteStored(target)
                     return@launch
                 }
@@ -303,13 +319,12 @@ class CacheManager(
                         cachedAt = System.currentTimeMillis(),
                     ),
                 )
-                onChanged?.invoke()
-                download(track, target)
+                notifyChanged()
+                download(track, target, token)
             } finally {
-                pendingStarts.remove(track.id)
-                cancelledStarts.remove(track.id)
+                activeTokens.remove(track.id, token)
                 invalidateDoneCache()
-                onChanged?.invoke()
+                notifyChanged()
             }
         }
         return EnqueueResult.ENQUEUED
@@ -339,7 +354,18 @@ class CacheManager(
                 val musicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
                 val dir = File(musicDir, "Sonora")
                 if (!dir.exists() && !dir.mkdirs()) return null
-                File(dir, displayName).absolutePath
+                var candidate = File(dir, displayName)
+                if (candidate.exists()) {
+                    val stem = displayName.substringBeforeLast('.')
+                    val ext = displayName.substringAfterLast('.', "")
+                    var suffix = 1
+                    while (candidate.exists() && suffix < 100) {
+                        val alt = if (ext.isNotEmpty()) "${stem}_$suffix.$ext" else "${stem}_$suffix"
+                        candidate = File(dir, alt)
+                        suffix++
+                    }
+                }
+                candidate.absolutePath
             }
         } catch (t: Throwable) {
             DiagLog.log("cache", "public download item failed: ${track.title} — ${t.message}")
@@ -370,33 +396,44 @@ class CacheManager(
         }
     }
 
-    private fun download(track: AudioTrack, target: String) {
+    private fun download(track: AudioTrack, target: String, token: String) {
+        var call: Call? = null
         try {
-            val request = Request.Builder().url(track.mediaUri)
-                .header("User-Agent", "SonoraPro/1.1 (Android)")
+            val httpUrl = track.mediaUri.toHttpUrlOrNull()
+                ?: throw IllegalArgumentException("Invalid stream URL")
+            val request = Request.Builder().url(httpUrl)
+                .header("User-Agent", "SonoraPro/1.2 (Android)")
                 .build()
-            val call = client.newCall(request)
+            call = client.newCall(request)
             activeCalls[track.id] = call
-            if (cancelledStarts.contains(track.id)) call.cancel()
+            if (activeTokens[track.id] != token) {
+                call.cancel()
+                deleteStored(target)
+                return
+            }
             var readTotal = 0L
             call.execute().use { resp ->
                 if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
-                val body = resp.body ?: throw IllegalStateException("Empty body")
+                val body = resp.body
                 val total = body.contentLength()
                 body.byteStream().use { input ->
                     openOutput(target).use { output ->
                         val buf = ByteArray(64 * 1024)
                         var lastPct = -1
                         while (true) {
+                            if (activeTokens[track.id] != token) {
+                                call.cancel()
+                                throw java.io.IOException("Cancelled")
+                            }
                             val n = input.read(buf)
                             if (n <= 0) break
                             output.write(buf, 0, n)
                             readTotal += n
                             if (total > 0) {
-                                val pct = (readTotal * 100 / total).toInt()
+                                val pct = (readTotal * 100 / total).toInt().coerceIn(0, 100)
                                 if (pct != lastPct) {
                                     lastPct = pct
-                                    _progress.value = _progress.value + (track.id to pct)
+                                    _progress.update { it + (track.id to pct) }
                                     if (pct % 10 == 0 || pct == 100) {
                                         store.upsertCached(
                                             CachedTrackInfo(
@@ -413,6 +450,10 @@ class CacheManager(
                     }
                 }
             }
+            if (activeTokens[track.id] != token) {
+                deleteStored(target)
+                return
+            }
             publishPublicItem(target, track)
             val finalSize = if (readTotal > 0) readTotal else storedSize(
                 CachedTrackInfo(trackId = track.id, localPath = target),
@@ -428,7 +469,7 @@ class CacheManager(
             DiagLog.log("cache", "Downloaded to Music/Sonora: ${track.title} ($finalSize bytes)")
         } catch (t: Throwable) {
             deleteStored(target)
-            if (!cancelledStarts.contains(track.id)) {
+            if (activeTokens[track.id] == token) {
                 store.upsertCached(
                     CachedTrackInfo(
                         trackId = track.id, localPath = target, format = track.codecLabel,
@@ -439,28 +480,29 @@ class CacheManager(
             }
             DiagLog.log("cache", "Failed: ${track.title} — ${t.message}")
         } finally {
-            activeCalls.remove(track.id)
-            _progress.value = _progress.value - track.id
+            if (call != null) activeCalls.remove(track.id, call) else activeCalls.remove(track.id)
+            _progress.update { it - track.id }
             invalidateDoneCache()
-            onChanged?.invoke()
+            notifyChanged()
         }
     }
 
     fun cancel(trackId: String) {
-        if (pendingStarts.contains(trackId) || activeCalls.containsKey(trackId)) {
-            cancelledStarts.add(trackId)
-        }
-        activeCalls[trackId]?.cancel()
+        activeTokens.remove(trackId)
+        activeCalls.remove(trackId)?.cancel()
+        _progress.update { it - trackId }
     }
 
     fun remove(trackId: String) {
         cancel(trackId)
-        store.cachedTrack(trackId)?.let { deleteStored(it.localPath) }
-        legacyDir.listFiles()?.filter { it.name.startsWith(safeId(trackId)) }
-            ?.forEach { it.delete() }
-        store.deleteCached(trackId)
-        invalidateDoneCache()
-        onChanged?.invoke()
+        scope.launch {
+            store.cachedTrack(trackId)?.let { deleteStored(it.localPath) }
+            legacyDir.listFiles()?.filter { it.name.startsWith(safeId(trackId)) }
+                ?.forEach { it.delete() }
+            store.deleteCached(trackId)
+            invalidateDoneCache()
+            notifyChanged()
+        }
     }
 
     fun totalSizeBytes(): Long =
@@ -469,14 +511,14 @@ class CacheManager(
             .sumOf { storedSize(it) }
 
     fun clearAll() {
-        cancelledStarts.addAll(pendingStarts)
-        cancelledStarts.addAll(activeCalls.keys)
-        activeCalls.values.forEach { it.cancel() }
-        activeCalls.clear()
-        store.cachedTracks().forEach { deleteStored(it.localPath) }
-        legacyDir.listFiles()?.forEach { it.delete() }
-        store.clearCached()
-        invalidateDoneCache()
-        onChanged?.invoke()
+        val ids = activeTokens.keys.toList() + activeCalls.keys.toList()
+        ids.forEach { cancel(it) }
+        scope.launch {
+            store.cachedTracks().forEach { deleteStored(it.localPath) }
+            legacyDir.listFiles()?.forEach { it.delete() }
+            store.clearCached()
+            invalidateDoneCache()
+            notifyChanged()
+        }
     }
 }

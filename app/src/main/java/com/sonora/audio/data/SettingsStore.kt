@@ -8,6 +8,15 @@ class SettingsStore(context: Context) {
     private val prefs: SharedPreferences =
         context.getSharedPreferences("sonora_settings", Context.MODE_PRIVATE)
 
+    init {
+        if (!prefs.getBoolean("crossfade_v35_default", false)) {
+            prefs.edit()
+                .putInt("crossfade_sec", 6)
+                .putBoolean("crossfade_v35_default", true)
+                .apply()
+        }
+    }
+
     var themeMode: String
         get() = prefs.getString("theme_mode", THEME_SYSTEM) ?: THEME_SYSTEM
         set(v) = prefs.edit().putString("theme_mode", v).apply()
@@ -69,18 +78,7 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean("skip_silence", false)
         set(v) = prefs.edit().putBoolean("skip_silence", v).apply()
     var crossfadeSec: Int
-        // v1.1.35 (user order, proper crossfade): ON at 6 s so the
-        // volume slow-down/slow-up is clearly audible. One-time
-        // migration sets existing installs to 6 s (v1.1.34's 4 s
-        // default / an old stored Off meant he never felt it);
-        // after that his Settings choice wins forever.
-        get() {
-            if (!prefs.getBoolean("crossfade_v35_default", false)) {
-                prefs.edit().putInt("crossfade_sec", 6)
-                    .putBoolean("crossfade_v35_default", true).apply()
-            }
-            return prefs.getInt("crossfade_sec", 6)
-        }
+        get() = prefs.getInt("crossfade_sec", 6)
         set(v) = prefs.edit().putInt("crossfade_sec", v).apply()
     var bitPerfectEnabled: Boolean
         get() = prefs.getBoolean("bitperfect_enabled", false)
@@ -212,6 +210,7 @@ class SettingsStore(context: Context) {
             testTakenMs = long("date", 0L),
             toneBassTreble = int("tone_bt", 0).coerceIn(-50, 50),
             toneInstrumentVocal = int("tone_iv", 0).coerceIn(-50, 50),
+            strengthPct = int("strength", 100).coerceIn(25, 100),
         )
     }
 
@@ -230,6 +229,7 @@ class SettingsStore(context: Context) {
             e.putLong("hearing_${suffix}date", s.testTakenMs)
             e.putInt("hearing_${suffix}tone_bt", s.toneBassTreble.coerceIn(-50, 50))
             e.putInt("hearing_${suffix}tone_iv", s.toneInstrumentVocal.coerceIn(-50, 50))
+            e.putInt("hearing_${suffix}strength", s.strengthPct.coerceIn(25, 100))
         }
         put("${route}_")
         put("") // mirror: the fallback copy for routes never saved
@@ -393,6 +393,34 @@ class SettingsStore(context: Context) {
     var showMiniPlayerArtwork: Boolean
         get() = prefs.getBoolean("show_mini_player_artwork", true)
         set(v) = prefs.edit().putBoolean("show_mini_player_artwork", v).apply()
+    /** Pro UI: glass card finish — "frosted", "subtle", or "crystal". */
+    var glassStyle: String
+        get() = prefs.getString("glass_style", "frosted") ?: "frosted"
+        set(v) = prefs.edit().putString("glass_style", v).apply()
+    /** Pro UI: glass card surface opacity multiplier (0.25f..0.92f). */
+    var glassOpacity: Float
+        get() = prefs.getFloat("glass_opacity", 0.58f).coerceIn(0.25f, 0.92f)
+        set(v) = prefs.edit().putFloat("glass_opacity", v.coerceIn(0.25f, 0.92f)).apply()
+    /** Pro UI: subtle ambient accent backdrop glow behind screens. */
+    var ambientGlowEnabled: Boolean
+        get() = prefs.getBoolean("ambient_glow", true)
+        set(v) = prefs.edit().putBoolean("ambient_glow", v).apply()
+    /** Pro UI: navigation bar style — "pill" (floating glass pill) or "docked". */
+    var navBarStyle: String
+        get() = prefs.getString("nav_bar_style", "pill") ?: "pill"
+        set(v) = prefs.edit().putString("nav_bar_style", v).apply()
+    /** Pro UI: card corner style — "rounded", "soft", or "sharp". */
+    var cardCornerStyle: String
+        get() = prefs.getString("card_corner_style", "rounded") ?: "rounded"
+        set(v) = prefs.edit().putString("card_corner_style", v).apply()
+    /** Pro UI: Now Playing screen backdrop — "dynamic", "glass", or "minimal". */
+    var nowPlayingBackdrop: String
+        get() = prefs.getString("np_backdrop", "dynamic") ?: "dynamic"
+        set(v) = prefs.edit().putString("np_backdrop", v).apply()
+    /** Pro UI: tactile haptic feedback on sliders, toggles, and player actions. */
+    var hapticsEnabled: Boolean
+        get() = prefs.getBoolean("haptics_enabled", true)
+        set(v) = prefs.edit().putBoolean("haptics_enabled", v).apply()
     /** v1.1.6 (forensic bisect): when ON, PlaybackService builds its player with the
      * default Media3 audio sink (custom DSP chain + audiofx skipped). Read once at
      * service onCreate — restart the app after changing. Default OFF. */
@@ -532,36 +560,38 @@ class SettingsStore(context: Context) {
         opacity = badgeOpacity,
     )
 
-    /** Persists a whole badge configuration (the sub-screen writes per control). */
+    /** Persists a whole badge configuration in a single SharedPreferences transaction. */
     fun saveBadgeConfig(c: SonoraLogic.BadgeConfig) {
-        badgeText = c.text
-        badgeFontKey = c.fontKey
-        badgeWeightKey = c.weightKey
-        badgeItalic = c.italic
-        badgeSizeSp = c.sizeSp
-        badgeLetterSpacingSp = c.letterSpacingSp
-        badgeColorMode = c.colorMode
-        badgeSingleArgb = c.singleArgb
-        badgeGradStartArgb = c.gradStartArgb
-        badgeGradEndArgb = c.gradEndArgb
-        badgeGlowEnabled = c.glowEnabled
-        badgeGlowIntensity = c.glowIntensity
-        badgeGlowRadius = c.glowRadius
-        badgeGlowColorMode = c.glowColorMode
-        badgeGlowArgb = c.glowArgb
-        badgeAnimMode = c.animMode
-        badgeAnimDurationMs = c.animDurationMs
-        badgeCaseMode = c.caseMode
-        badgeRainbowPalette = c.rainbowPalette
-        badgeRainbowReverse = c.rainbowReverse
-        badgeGradDirection = c.gradDirection
-        badgeOutlineEnabled = c.outlineEnabled
-        badgeOutlineWidth = c.outlineWidth
-        badgeShadowEnabled = c.shadowEnabled
-        badgeShadowStrength = c.shadowStrength
-        badgeHomeAlign = c.homeAlign
-        badgeUnderline = c.underline
-        badgeOpacity = c.opacity
+        prefs.edit()
+            .putString("badge_text", c.text)
+            .putString("badge_font", c.fontKey)
+            .putString("badge_weight", c.weightKey)
+            .putBoolean("badge_italic", c.italic)
+            .putFloat("badge_size_sp", c.sizeSp)
+            .putFloat("badge_spacing_sp", c.letterSpacingSp)
+            .putString("badge_color_mode", c.colorMode)
+            .putLong("badge_color_single", c.singleArgb)
+            .putLong("badge_grad_start", c.gradStartArgb)
+            .putLong("badge_grad_end", c.gradEndArgb)
+            .putBoolean("badge_glow_on", c.glowEnabled)
+            .putFloat("badge_glow_intensity", c.glowIntensity)
+            .putFloat("badge_glow_radius", c.glowRadius)
+            .putString("badge_glow_color_mode", c.glowColorMode)
+            .putLong("badge_glow_color", c.glowArgb)
+            .putString("badge_anim_mode", c.animMode)
+            .putInt("badge_anim_ms", c.animDurationMs)
+            .putString("badge_case", c.caseMode)
+            .putString("badge_palette", c.rainbowPalette)
+            .putBoolean("badge_reverse", c.rainbowReverse)
+            .putString("badge_grad_dir", c.gradDirection)
+            .putBoolean("badge_outline_on", c.outlineEnabled)
+            .putFloat("badge_outline_w", c.outlineWidth)
+            .putBoolean("badge_shadow_on", c.shadowEnabled)
+            .putFloat("badge_shadow_s", c.shadowStrength)
+            .putString("badge_align", c.homeAlign)
+            .putBoolean("badge_underline", c.underline)
+            .putFloat("badge_opacity", c.opacity)
+            .apply()
     }
 
     /** "Reset to default" on the badge sub-screen: drops every badge key. */
