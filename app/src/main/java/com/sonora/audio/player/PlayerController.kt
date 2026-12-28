@@ -1869,6 +1869,7 @@ class PlayerController(
             }
         }
 
+        @OptIn(androidx.media3.common.util.UnstableApi::class)
         override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
             var found = LiveFormat()
             for (group in tracks.groups) {

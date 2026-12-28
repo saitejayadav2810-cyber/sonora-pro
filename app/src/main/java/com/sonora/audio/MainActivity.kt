@@ -501,7 +501,7 @@ private fun MainActivity.SonoraRoot(container: AppContainer) {
         textSizeMode = settings.textSizeMode
         fontFamilyMode = settings.fontFamilyMode
     }
-    remember(Unit) { syncUiTokens() }
+    remember(Unit) { syncUiTokens(); true }
     LaunchedEffect(version) { syncUiTokens() }
     val playingNow by controller.isPlaying.collectAsState()
     LaunchedEffect(version, playingNow) {

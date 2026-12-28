@@ -73,6 +73,7 @@ fun HearingTestScreen(ui: SonoraUi, onBack: () -> Unit) {
     val settings = ui.settings
     val context = LocalContext.current
     val route by DspRuntime.route.collectAsState()
+    val isPlaying by ui.controller.isPlaying.collectAsState()
     val tonePlayer = remember { HearingTonePlayer(context.applicationContext.cacheDir) }
     DisposableEffect(Unit) { onDispose { tonePlayer.release() } }
 
@@ -322,7 +323,7 @@ fun HearingTestScreen(ui: SonoraUi, onBack: () -> Unit) {
                         color = So.Muted,
                         style = MaterialTheme.typography.bodySmall,
                     )
-                    if (ui.controller.isPlaying.value) {
+                    if (isPlaying) {
                         Spacer(Modifier.height(8.dp))
                         Text(
                             "Playback will pause automatically during the test and resume for live preview.",

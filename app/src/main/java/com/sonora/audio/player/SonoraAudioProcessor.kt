@@ -3,6 +3,7 @@ package com.sonora.audio.player
 import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.BaseAudioProcessor
+import androidx.media3.common.util.UnstableApi
 import com.sonora.audio.data.DiagLog
 import com.sonora.audio.data.DspLogic
 import java.nio.ByteBuffer
@@ -40,6 +41,7 @@ import kotlin.math.roundToInt
  * Settings are read from [DspRuntime] per buffer, so UI changes
  * apply live without rebuilding the player.
  */
+@OptIn(UnstableApi::class)
 class SonoraAudioProcessor : BaseAudioProcessor() {
 
     private var sampleRate = -1
