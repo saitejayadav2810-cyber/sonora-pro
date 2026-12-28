@@ -165,7 +165,7 @@ private fun SongsList(ui: SonoraUi, tracks: List<com.sonora.audio.data.AudioTrac
     if (tracks.isEmpty()) {
         EmptyErrorState(
             title = "No songs",
-            message = "No supported audio files match. Sonora plays FLAC, WAV, ALAC, MP3, OGG, OPUS and M4A files longer than the minimum duration set in Settings.",
+            message = "No supported audio files match. Sonora Pro plays FLAC, WAV, ALAC, MP3, OGG, OPUS and M4A files longer than the minimum duration set in Settings.",
             actionLabel = "Scan now",
             onAction = ui.onScan,
         )
@@ -218,7 +218,7 @@ private fun OfflineTab(ui: SonoraUi) {
     if (records.isEmpty()) {
         EmptyErrorState(
             title = "No downloads yet",
-            message = "Songs you download in Sonora appear here and play without a network. Downloads are saved in Music/Sonora.",
+            message = "Songs you download in Sonora Pro appear here and play without a network. Downloads are saved in Music/Sonora.",
         )
         return
     }

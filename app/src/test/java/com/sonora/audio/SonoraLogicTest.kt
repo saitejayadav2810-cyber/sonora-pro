@@ -588,6 +588,16 @@ class SonoraLogicTest {
         assertNull(BackupLogic.parseBackup(""))
     }
 
+    @Test fun backup_tagsSonoraProAndImportsLegacySonoraAudio() {
+        val encoded = BackupLogic.buildBackup(
+            BackupLogic.BackupData(favoriteIds = listOf("local_1")),
+        )
+        assertTrue(org.json.JSONObject(encoded).getString("app") == "sonora-pro")
+        val legacyJson = """{"app":"sonora-audio","playlists":[],"favorites":["local_42"],"eqPresets":[]}"""
+        val parsed = BackupLogic.parseBackup(legacyJson)!!
+        assertEquals(listOf("local_42"), parsed.favoriteIds)
+    }
+
     // ---- Phase 5 DTO -> domain mapper tests (Extension A) ----
 
     @Test fun mapper_audius_fullFixture() {

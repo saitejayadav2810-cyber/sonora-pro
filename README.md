@@ -1,13 +1,16 @@
-# Sonora Audio
+# Sonora Pro
+
+Pro edition of Sonora Audio (`com.sonora.pro`), forked from [`saitejayadav2810-cyber/sonara`](https://github.com/saitejayadav2810-cyber/sonara) so **Sonora Pro** installs cleanly side-by-side alongside **Sonora Audio** (`com.sonora.audio`).
 
 Native Android hi-res audio player. Local-first: scans the device's
 MediaStore for FLAC / WAV / ALAC / MP3 / OGG / OPUS / M4A, plays through
 AndroidX Media3 (ExoPlayer) with a custom 10-band EQ + ReplayGain DSP
-chain, and browses three free catalogs — Internet Archive, Audius and
-Jamendo — behind one unified search. Package `com.sonora.audio`.
+chain, and browses free catalogs — Internet Archive, Audius, Jamendo,
+and JioSaavn — behind one unified search. Application ID `com.sonora.pro`
+(Kotlin namespace `com.sonora.audio`).
 
-**Current version: v1.1.41 (versionCode 43)** — movie poster/year/count fix (compilation albums no longer lend their poster, year or size to movies); previous v1.1.40 (code 42) ANR fix, v1.1.39 (code 41) Home/Movies disk cache, v1.1.38 (code 40) stability/DSP/UI polish, v1.1.37 (code 39) scroll/loop/loading fixes; earlier v1.1.36 (versionCode 38) — Movies rebuilt song-first: songs fetched then classified/grouped by real movie name (From-title / album name), private songs separate section, variants merged, never 0 songs (see AUDIT_v1136.md); previous v1.1.35 (versionCode 37) — Movies & Private Songs LAST Home section, crossfade proper 6 s (see AUDIT_v1135.md); previous v1.1.34 (versionCode 36) — Movies category, Search-tap -> Trending loop fix, realtime chart trending with strict old-song drop, fingerprint duplicate elimination (see AUDIT_v1134.md); previous v1.1.33 (versionCode 35) — Phases 1–9 complete, plus the 19-point fix build, the v1.1.4 regression-fix build, the v1.1.5 playback-hardening + EQ3 Cards build, the v1.1.6 forensic bisect build, the v1.1.7 onConnect command-set fix, the v1.1.8 user-list build (Home "Your playlists", locked C3c player, redesigned Add-to-Playlist popup), the v1.1.12 stability + smoothness build, the v1.1.13 navigation hotfix, the v1.1.14 karaoke build, the v1.1.15 stable build (progressive + hardware-accelerated karaoke, mic relocated to the quality-chip row, full from-scratch audit), the v1.1.16 karaoke hotfix, the v1.1.17 stable build (tap-to-play latency, selection smoothness, karaoke removed), and the v1.1.18 stable build — Adaptive Hearing (Samsung Adapt Sound mirror: discrete-beep per-ear test, age presets, Clear/Soft, per-route profiles under the EQ) + Tone (SoundAlive's Bass–Treble and Instrument–Vocal balance dials), the Bass & Stage card removed (controls zeroed by a one-time migration), the rapid-tap playback-stuck fix (transport coalescing, generation-guarded background work, watchdog stand-down gates, settle self-check), Name Badge spacing root-cause fix + case/palette/gradient/outline/shadow/alignment/underline/opacity options + Bounce/Shimmer animations, Home suggestion-language chips (Telugu/Hindi/Tamil/English/Malayalam/Kannada/Punjabi driving every Home feed, per-language feed cache), Previous always goes to the previous song on every surface, the Search-play queue regression fixed (queue = tapped + the loaded Home trending feed), and a full cross-version regression audit — with the full sweep in AUDIT_v1118.md — plus the v1.1.22 download build: a player Download icon at the former karaoke mic spot, downloads saved to the public Music/Sonora folder so they survive uninstall, and Home's Most played rail replaced by an Offline songs rail of Sonora downloads (see Version history).
-Delivered APK is debug-signed (same signer as v1.0.0, installs over it).
+**Current base version: v1.1.41-pro (versionCode 44)** — forked from v1.1.41 (versionCode 43): movie poster/year/count fix (compilation albums no longer lend their poster, year or size to movies); previous v1.1.40 (code 42) ANR fix, v1.1.39 (code 41) Home/Movies disk cache, v1.1.38 (code 40) stability/DSP/UI polish, v1.1.37 (code 39) scroll/loop/loading fixes; earlier v1.1.36 (versionCode 38) — Movies rebuilt song-first: songs fetched then classified/grouped by real movie name (From-title / album name), private songs separate section, variants merged, never 0 songs (see AUDIT_v1136.md); previous v1.1.35 (versionCode 37) — Movies & Private Songs LAST Home section, crossfade proper 6 s (see AUDIT_v1135.md); previous v1.1.34 (versionCode 36) — Movies category, Search-tap -> Trending loop fix, realtime chart trending with strict old-song drop, fingerprint duplicate elimination (see AUDIT_v1134.md); previous v1.1.33 (versionCode 35) — Phases 1–9 complete, plus the 19-point fix build, the v1.1.4 regression-fix build, the v1.1.5 playback-hardening + EQ3 Cards build, the v1.1.6 forensic bisect build, the v1.1.7 onConnect command-set fix, the v1.1.8 user-list build (Home "Your playlists", locked C3c player, redesigned Add-to-Playlist popup), the v1.1.12 stability + smoothness build, the v1.1.13 navigation hotfix, the v1.1.14 karaoke build, the v1.1.15 stable build (progressive + hardware-accelerated karaoke, mic relocated to the quality-chip row, full from-scratch audit), the v1.1.16 karaoke hotfix, the v1.1.17 stable build (tap-to-play latency, selection smoothness, karaoke removed), and the v1.1.18 stable build — Adaptive Hearing (Samsung Adapt Sound mirror: discrete-beep per-ear test, age presets, Clear/Soft, per-route profiles under the EQ) + Tone (SoundAlive's Bass–Treble and Instrument–Vocal balance dials), the Bass & Stage card removed (controls zeroed by a one-time migration), the rapid-tap playback-stuck fix (transport coalescing, generation-guarded background work, watchdog stand-down gates, settle self-check), Name Badge spacing root-cause fix + case/palette/gradient/outline/shadow/alignment/underline/opacity options + Bounce/Shimmer animations, Home suggestion-language chips (Telugu/Hindi/Tamil/English/Malayalam/Kannada/Punjabi driving every Home feed, per-language feed cache), Previous always goes to the previous song on every surface, the Search-play queue regression fixed (queue = tapped + the loaded Home trending feed), and a full cross-version regression audit — with the full sweep in AUDIT_v1118.md — plus the v1.1.22 download build: a player Download icon at the former karaoke mic spot, downloads saved to the public Music/Sonora folder so they survive uninstall, and Home's Most played rail replaced by an Offline songs rail of Sonora downloads (see Version history).
+Delivered APK is debug-signed (`com.sonora.pro`, installs alongside `com.sonora.audio`).
 
 ## Build & test (manual pipeline — no Gradle in this tree)
 
@@ -1869,13 +1872,12 @@ newer one may need an uninstall first, which clears app data.
 
 ## GitHub Actions build
 
-A real Gradle project mirroring this source lives in
-`~/workspace/sonora-audio-android`. Public repo:
-`github.com/saitejayadav2810-cyber/sonara`.
-Pushing to `main` (or running the workflow manually)
-builds a debug APK on GitHub's runners: open the repo's **Actions**
-tab → latest **Build debug APK** run → download the **app-debug**
-artifact.
+Public repo: `github.com/saitejayadav2810-cyber/sonora-pro`
+(forked from `github.com/saitejayadav2810-cyber/sonara`).
+Pushing to `main`, opening a pull request against `main`, or running the
+workflow manually builds a debug APK on GitHub's runners: open the repo's
+**Actions** tab → latest **Build debug APK** run → download the
+**app-debug** artifact.
 
 Secrets (optional — the build passes without them): repo
 **Settings → Secrets and variables → Actions** → add

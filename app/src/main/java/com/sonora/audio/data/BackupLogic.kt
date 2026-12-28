@@ -22,7 +22,7 @@ object BackupLogic {
 
     fun buildBackup(data: BackupData): String {
         val root = JSONObject()
-        root.put("app", "sonora-audio")
+        root.put("app", "sonora-pro")
         root.put("version", 1)
         val pls = JSONArray()
         data.playlists.forEach { p ->
@@ -44,7 +44,8 @@ object BackupLogic {
     fun parseBackup(text: String): BackupData? {
         return try {
             val root = JSONObject(text)
-            if (root.optString("app") != "sonora-audio") return null
+            val app = root.optString("app")
+            if (app != "sonora-pro" && app != "sonora-audio") return null
             val playlists = ArrayList<BackupPlaylist>()
             val pls = root.optJSONArray("playlists") ?: JSONArray()
             for (i in 0 until pls.length()) {
